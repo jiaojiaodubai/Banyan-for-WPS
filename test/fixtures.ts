@@ -85,6 +85,17 @@ export function makeBibliographyLines(count: number): BibliographyLine[] {
 export function resetTestDocument(): void {
   const document = wps.ActiveDocument
 
+  // WPS 的 Footnotes.Add / Endnotes.Add 会把选区留在注释 story 里。先回到正文
+  // 末尾，避免在（可能已被删除的）注释 story 里继续清理。
+  try {
+    const caret = document.Content.Duplicate
+    caret.Collapse(wps.Enum.wdCollapseEnd)
+    caret.Select()
+  }
+  catch {
+    // 选区恢复失败不影响后续清理。
+  }
+
   for (let i = document.Fields.Count; i >= 1; i -= 1) {
     try {
       const field = document.Fields.Item(i)
@@ -99,6 +110,23 @@ export function resetTestDocument(): void {
   for (let i = document.Footnotes.Count; i >= 1; i -= 1) {
     try {
       document.Footnotes.Item(i).Delete()
+    }
+    catch {
+      // 继续清理剩余的测试残留。
+    }
+  }
+
+  // 尾注集合在旧宿主上可能不存在：读不到计数时跳过，不影响其余清理。
+  let endnoteCount = 0
+  try {
+    endnoteCount = document.Endnotes.Count
+  }
+  catch {
+    endnoteCount = 0
+  }
+  for (let i = endnoteCount; i >= 1; i -= 1) {
+    try {
+      document.Endnotes.Item(i).Delete()
     }
     catch {
       // 继续清理剩余的测试残留。

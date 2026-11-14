@@ -163,6 +163,39 @@
         background: var(--input-bg);
       }
 
+      .field-select {
+        height: var(--control-height);
+        border: 1px solid var(--input-border);
+        border-radius: 6px;
+        background: var(--input-bg);
+        color: var(--text-main);
+        font-size: inherit;
+        font-family: inherit;
+        width: 100%;
+        padding: 0 6px;
+        cursor: pointer;
+      }
+
+      .field-select:hover {
+        border-color: var(--input-hover-border);
+      }
+
+      .field-select:focus {
+        outline: none;
+        border-color: var(--input-active-border);
+      }
+
+      .field-select:disabled {
+        cursor: not-allowed;
+        color: var(--button-disabled-text);
+        background: var(--button-disabled-bg);
+        border-color: var(--input-border);
+      }
+
+      .style-row-label.is-disabled {
+        color: var(--button-disabled-text);
+      }
+
       .button {
         min-width: 72px;
         height: var(--control-height);
@@ -221,6 +254,10 @@
         <div class="content">
           <banyan-checkbox id="syncItems" checked></banyan-checkbox>
           <banyan-checkbox id="refreshAll" checked></banyan-checkbox>
+          <div class="style-row">
+            <div class="style-row-label" id="note-type-label"></div>
+            <select class="field-select" id="note-type"></select>
+          </div>
         </div>
       </section>
       <section id="section-chapter">
