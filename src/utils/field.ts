@@ -4,6 +4,7 @@ import type {
   BibliographyLine,
   BibliographyTitle,
   Citation,
+  CitationContext,
   CitationSource,
   IntextCitation,
   NoteCitation,
@@ -34,6 +35,28 @@ export type BanyanFieldData = {
   id?: string
   type: string
   content: RichText
+}
+
+/**
+ * 注释种类。note-citation 的域数据本身不区分脚注/尾注：同一份数据既可以放进
+ * 脚注，也可以放进尾注，种类只由宿主备注集合（story）决定，这样用户在 WPS 里
+ * 执行“脚注↔尾注转换”后数据仍然有效。
+ */
+export type NoteType = "footnote" | "endnote"
+
+export const NOTE_TYPE_FOOTNOTE = "footnote" as const
+export const NOTE_TYPE_ENDNOTE = "endnote" as const
+
+/** 脚注与尾注对象在宿主侧只共享 Range/Reference/Delete 这组成员。 */
+export type NoteHandle = Wps.Footnote | Wps.Endnote
+
+/**
+ * 发送给后端的 context。core 合约允许 note 引注额外携带 `noteType` 宿主事实；
+ * 本仓库的 `typings/style.d.ts` 是后端接口文件的本地副本，按约束不能直接改，
+ * 因此用交叉类型扩展（等同 TypeScript 类型扩展写法）。
+ */
+export type HostCitationContext = CitationContext & {
+  noteType?: NoteType
 }
 
 /**
@@ -146,7 +169,7 @@ export function asStyleIdentifier(style: { id: string; title: string }): StyleId
 }
 
 export type RebuiltNoteCitation = {
-  note: Wps.Footnote
+  note: NoteHandle
   field: Wps.Field
 }
 
@@ -568,12 +591,28 @@ export function moveCaretToPosition(position: number): void {
 }
 
 /**
- * 把光标移回正文中脚注引用之后。
+ * 把光标移回正文中注释引用之后。
  *
- * WPS 的 `Footnotes.Add` 会把插入点留在脚注里（Word 不会），创建/重建脚注后需要回移。
+ * WPS 的 `Footnotes.Add` / `Endnotes.Add` 会把插入点留在注释 story 里（Word 不会），
+ * 创建/重建注释后需要回移。引用的位置属于正文 story，`moveCaretToPosition` 用的
+ * 是正文范围，因此脚注与尾注共用这段逻辑。
  */
-export function restoreMainTextAfterNote(note: Wps.Footnote): void {
+export function restoreMainTextAfterNote(note: NoteHandle): void {
   moveCaretToPosition(note.Reference.End)
+}
+
+/**
+ * 从 `base` 所在的 story 派生一个范围。
+ *
+ * 注释 story 的字符位置是 story 内坐标，`ActiveDocument.Range()` 永远落在正文
+ * story，跨 story 直接按坐标建范围会把内容插到错误的位置。因此凡是可能要处理
+ * 注释内域（脚注/尾注正文、尾注区书目）的代码，都必须从域、注释或 story range
+ * 的 `Duplicate` 派生范围。
+ */
+export function duplicateRangeLike(base: Wps.Range, start: number, end: number): Wps.Range {
+  const range = base.Duplicate
+  range.SetRange(start, end)
+  return range
 }
 
 /**
@@ -581,12 +620,10 @@ export function restoreMainTextAfterNote(note: Wps.Footnote): void {
  * `BibliographyWholeFieldRange`。
  *
  * `Field.Result` 默认落在域内部（`Result.End` 就是域结束标记的位置），要在域后插入内容
- * 必须用这个范围。
+ * 必须用这个范围。范围从 `Code.Duplicate` 派生，因此在脚注/尾注 story 里同样可用。
  */
 export function getWholeFieldRange(field: Wps.Field): Wps.Range {
-  const range = wps.ActiveDocument.Range().Duplicate
-  range.SetRange(field.Code.Start - 1, field.Result.End + 1)
-  return range
+  return duplicateRangeLike(field.Code, field.Code.Start - 1, field.Result.End + 1)
 }
 
 export function getCaretStart(): Wps.Range {
@@ -745,17 +782,23 @@ export function removeFieldSafely(field: Wps.Field | null | undefined): void {
   }
 }
 
-export function removeFootnoteSafely(footnote: Wps.Footnote | null | undefined): void {
-  if (!footnote) {
+/** 尽力删除一条注释（回滚路径使用）；脚注/尾注共用。 */
+export function removeNoteSafely(note: NoteHandle | null | undefined): void {
+  if (!note) {
     return
   }
 
   try {
-    footnote.Delete()
+    note.Delete()
   }
   catch {
     // 回滚路径下的尽力清理。
   }
+}
+
+/** 只处理脚注的兼容包装。 */
+export function removeFootnoteSafely(footnote: Wps.Footnote | null | undefined): void {
+  removeNoteSafely(footnote)
 }
 
 export function createEmptyCitationSource(): CitationSource {
@@ -816,8 +859,24 @@ export type CitationFieldPair = {
 
 export type NoteCitationFieldPair = {
   id: string
-  note: Wps.Footnote
+  note: NoteHandle
   field: Wps.Field
+  /** 这条引注所在的注释种类，由宿主 story 决定。 */
+  kind: NoteType
+}
+
+/**
+ * WPS 备注集合（`range.Footnotes` / `range.Endnotes` / 文档集合）的最小交集。
+ * 四个集合的 `Item` 返回具体类型，结构上都能赋值给这个形状。
+ */
+type NoteCollection = {
+  readonly Count: number
+  Item: (index: number) => NoteHandle
+}
+
+type RangeNoteCollection = {
+  readonly Footnotes: NoteCollection
+  readonly Endnotes: NoteCollection
 }
 
 export function collectIntextCitationFieldsInRange(range: Wps.Range): CitationFieldPair[] {
@@ -855,41 +914,358 @@ export function collectIntextCitationFieldsInRange(range: Wps.Range): CitationFi
   return pairs
 }
 
-export function collectNoteCitationFootnotesInRange(range: Wps.Range): NoteCitationFieldPair[] {
+/**
+ * 收集范围内的 note citation（脚注 + 尾注）。
+ *
+ * 用宿主自己的 range-scoped 集合（`Range.Footnotes` / `Range.Endnotes`）定位，
+ * 再按引用标记起点过滤边界：集合边界语义在不同宿主上不完全一致，而 VBA 侧用的是
+ * `reference.Start in [range.Start, range.End)` 的严格语义，两边必须对齐。
+ */
+export function collectNoteCitationsInRange(range: Wps.Range): NoteCitationFieldPair[] {
   const pairs: NoteCitationFieldPair[] = []
   const seen = new Set<string>()
-  const broken: Wps.Footnote[] = []
-  const footnotes = range.Footnotes
-  const count = footnotes.Count
+  const broken: NoteHandle[] = []
+  const footnotes = getRangeNoteCollection(range, NOTE_TYPE_FOOTNOTE)
+  if (footnotes) {
+    collectNoteCitationsFromCollection(pairs, footnotes, NOTE_TYPE_FOOTNOTE, range.Start, range.End, seen, broken)
+  }
+  const endnotes = getRangeNoteCollection(range, NOTE_TYPE_ENDNOTE)
+  if (endnotes) {
+    collectNoteCitationsFromCollection(pairs, endnotes, NOTE_TYPE_ENDNOTE, range.Start, range.End, seen, broken)
+  }
+  for (let i = broken.length - 1; i >= 0; i -= 1) {
+    removeNoteSafely(broken[i])
+  }
+  return pairs
+}
+
+/** 文档里所有 Banyan note citation（脚注集合在前、尾注集合在后，与 VBA 顺序一致）。 */
+export function collectAllNoteCitations(): NoteCitationFieldPair[] {
+  const pairs: NoteCitationFieldPair[] = []
+  const seen = new Set<string>()
+  const broken: NoteHandle[] = []
+  const footnotes = getDocumentNoteCollection(NOTE_TYPE_FOOTNOTE)
+  if (footnotes) {
+    collectNoteCitationsFromCollection(pairs, footnotes, NOTE_TYPE_FOOTNOTE, null, null, seen, broken)
+  }
+  const endnotes = getDocumentNoteCollection(NOTE_TYPE_ENDNOTE)
+  if (endnotes) {
+    collectNoteCitationsFromCollection(pairs, endnotes, NOTE_TYPE_ENDNOTE, null, null, seen, broken)
+  }
+  for (let i = broken.length - 1; i >= 0; i -= 1) {
+    removeNoteSafely(broken[i])
+  }
+  return pairs
+}
+
+/**
+ * 取文档级备注集合；宿主缺少该 API（旧 WPS 没有 Endnotes）时返回 null。
+ * 尾注缺失只影响尾注路径，脚注/in-text 必须继续可用。
+ */
+function getDocumentNoteCollection(kind: NoteType): NoteCollection | null {
+  try {
+    return (kind === NOTE_TYPE_ENDNOTE
+      ? wps.ActiveDocument.Endnotes
+      : wps.ActiveDocument.Footnotes) as unknown as NoteCollection
+  }
+  catch {
+    return null
+  }
+}
+
+/** 取范围内备注集合；宿主缺少该集合属性时返回 null。 */
+function getRangeNoteCollection(range: Wps.Range, kind: NoteType): NoteCollection | null {
+  try {
+    const collector = range as unknown as RangeNoteCollection
+    return (kind === NOTE_TYPE_ENDNOTE ? collector.Endnotes : collector.Footnotes) ?? null
+  }
+  catch {
+    return null
+  }
+}
+
+/** 兼容包装：只返回脚注引注（旧调用方）。 */
+export function collectNoteCitationFootnotesInRange(range: Wps.Range): NoteCitationFieldPair[] {
+  return collectNoteCitationsInRange(range).filter((pair) => pair.kind === NOTE_TYPE_FOOTNOTE)
+}
+
+function collectNoteCitationsFromCollection(
+  pairs: NoteCitationFieldPair[],
+  collection: NoteCollection,
+  kind: NoteType,
+  rangeStart: number | null,
+  rangeEnd: number | null,
+  seen: Set<string>,
+  broken: NoteHandle[],
+): void {
+  const count = collection.Count
   for (let i = 1; i <= count; i += 1) {
-    const note = footnotes.Item(i)
-    if (note.Range.Fields.Count === 0) {
-      continue
+    const note = collection.Item(i)
+    if (!note) continue
+
+    if (rangeStart !== null && rangeEnd !== null) {
+      // 边界过滤失败（宿主读取异常）时按“不在范围内”处理，宁可漏也不误删。
+      let referenceStart = 0
+      try {
+        referenceStart = note.Reference.Start
+      }
+      catch {
+        continue
+      }
+      if (referenceStart < rangeStart || referenceStart >= rangeEnd) continue
     }
 
+    if (note.Range.Fields.Count === 0) continue
     const field = note.Range.Fields.Item(1)
-    if (!field || field.Type !== wps.Enum.wdFieldAddin) {
-      continue
-    }
+    if (!field || field.Type !== wps.Enum.wdFieldAddin) continue
 
     const parsed = getBanyanFieldCode(field)
-    if (!parsed || parsed.kind !== "citation") {
-      continue
-    }
+    if (!parsed || parsed.kind !== "citation") continue
 
     if (parsed.id.length === 0) {
-      // 脚注引注损坏时连同整个脚注一起删除。
+      // 引注损坏时连同整个注释一起删除；脚注/尾注同样处理。
       broken.push(note)
       continue
     }
 
-    pairs.push({ id: uniqueCitationId(field, parsed.id, seen), note, field })
+    pairs.push({ id: uniqueCitationId(field, parsed.id, seen), note, field, kind })
   }
+}
 
-  for (let i = broken.length - 1; i >= 0; i -= 1) {
-    removeFootnoteSafely(broken[i])
+/** 一条注释里的第一个 Banyan note citation 域。 */
+export function findNoteCitationInNote(note: NoteHandle): NoteCitationFieldPair | null {
+  try {
+    const fields = note.Range.Fields
+    for (let i = 1; i <= fields.Count; i += 1) {
+      const field = fields.Item(i)
+      if (field.Type !== wps.Enum.wdFieldAddin) continue
+      const parsed = getBanyanFieldCode(field)
+      if (!parsed || parsed.kind !== "citation") continue
+      const data = readFieldData<NoteCitation>(field)
+      if (!isNoteCitation(data)) return null
+      return {
+        id: parsed.id,
+        note,
+        field,
+        kind: noteTypeFromNote(note),
+      }
+    }
   }
-  return pairs
+  catch (error) {
+    logWarn("Field", "Failed to find note citation in note.", error)
+  }
+  return null
+}
+
+
+// --- 注释种类策略 ----------------------------------------------------------
+
+/** 由 story 判断注释种类；不是注释 story 时返回 null。 */
+export function noteTypeFromStoryType(storyType: number): NoteType | null {
+  if (storyType === wps.Enum.wdEndnotesStory) return NOTE_TYPE_ENDNOTE
+  if (storyType === wps.Enum.wdFootnotesStory) return NOTE_TYPE_FOOTNOTE
+  return null
+}
+
+/** 注释对象的种类；读不到 story 时按脚注处理（旧宿主退路）。 */
+export function noteTypeFromNote(note: NoteHandle): NoteType {
+  try {
+    return noteTypeFromStoryType(note.Range.StoryType) ?? NOTE_TYPE_FOOTNOTE
+  }
+  catch {
+    return NOTE_TYPE_FOOTNOTE
+  }
+}
+
+export function isEndnoteNote(note: NoteHandle): boolean {
+  return noteTypeFromNote(note) === NOTE_TYPE_ENDNOTE
+}
+
+export function isFootnoteNote(note: NoteHandle): boolean {
+  return noteTypeFromNote(note) === NOTE_TYPE_FOOTNOTE
+}
+
+/**
+ * 集合里是否存在 Banyan note citation 域（不解析数据）。
+ *
+ * 只判断“有没有”，命中即返回：VBA 的 FieldNoteKindInDocument 用计数比较 > 0，
+ * 但周边只是布尔判定，扫描全部注释在百注释文档上要 0.7 s 量级（实测），
+ * 因此改成首个命中就短路，结果等价。
+ */
+function hasNoteCitationInCollection(collection: NoteCollection): boolean {
+  try {
+    const total = collection.Count
+    for (let i = 1; i <= total; i += 1) {
+      const note = collection.Item(i)
+      if (!note || note.Range.Fields.Count === 0) continue
+      const field = note.Range.Fields.Item(1)
+      if (!field || field.Type !== wps.Enum.wdFieldAddin) continue
+      const parsed = getBanyanFieldCode(field)
+      if (parsed && parsed.kind === "citation") return true
+    }
+  }
+  catch (error) {
+    logWarn("Field", "Failed to scan note citations.", error)
+  }
+  return false
+}
+
+/**
+ * 文档里已有的 Banyan note 种类（VBA 的 FieldNoteKindInDocument）：
+ * 优先识别尾注；没有 Banyan note 时，如果文档只有尾注（刚用 WPS 转换过、还没刷新）
+ * 也按尾注，否则按脚注（旧默认）。旧 WPS 没有 Endnotes API 时只会得到脚注。
+ */
+export function noteTypeInDocument(): NoteType {
+  const endnotes = getDocumentNoteCollection(NOTE_TYPE_ENDNOTE)
+  const footnotes = getDocumentNoteCollection(NOTE_TYPE_FOOTNOTE)
+
+  if (endnotes && hasNoteCitationInCollection(endnotes)) {
+    return NOTE_TYPE_ENDNOTE
+  }
+  if (footnotes && hasNoteCitationInCollection(footnotes)) {
+    return NOTE_TYPE_FOOTNOTE
+  }
+  try {
+    if (endnotes && footnotes && endnotes.Count > 0 && footnotes.Count === 0) {
+      return NOTE_TYPE_ENDNOTE
+    }
+  }
+  catch {
+    // 读不到备注集合时按脚注处理。
+  }
+  return NOTE_TYPE_FOOTNOTE
+}
+
+/** 新建 note citation 的种类：显式偏好优先，"auto" 跟随文档已有注释。 */
+export function noteTypeForNewNote(preferenceNoteType: string): NoteType {
+  if (preferenceNoteType === NOTE_TYPE_FOOTNOTE || preferenceNoteType === NOTE_TYPE_ENDNOTE) {
+    return preferenceNoteType
+  }
+  return noteTypeInDocument()
+}
+
+const NOTE_ENDNOTE_LOCATION_SECTION = 0
+const NOTE_ENDNOTE_LOCATION_DOCUMENT = 1
+
+/**
+ * 尾注位置：每节末尾 / 文档末尾。读取失败时保守按“文档末尾”（同 VBA）。
+ * 某些宿主在 `Document.EndnoteOptions` 上会报错，因此从 `Content` 上读。
+ */
+export function endnoteLocation(): "endOfSection" | "endOfDocument" {
+  try {
+    const location = wps.ActiveDocument.Content.EndnoteOptions.Location
+    if (location === NOTE_ENDNOTE_LOCATION_SECTION) return "endOfSection"
+    if (location === NOTE_ENDNOTE_LOCATION_DOCUMENT) return "endOfDocument"
+    // 未知枚举值按“文档末尾”处理（与 Word 构建读不到时的保守回退一致）。
+    return "endOfDocument"
+  }
+  catch {
+    return "endOfDocument"
+  }
+}
+
+/** 取注释 story 的范围；没有任何该种类注释时宿主返回 null（不抛错）。 */
+export function getNoteStoryRange(kind: NoteType): Wps.Range | null {
+  try {
+    const storyType = kind === NOTE_TYPE_ENDNOTE
+      ? wps.Enum.wdEndnotesStory
+      : wps.Enum.wdFootnotesStory
+    const range = wps.ActiveDocument.StoryRanges.Item(storyType) as Wps.Range | null
+    return range ?? null
+  }
+  catch {
+    return null
+  }
+}
+
+/** 注释 story 里的 Banyan 书目域。 */
+export function collectBibliographyFieldsInNoteStory(kind: NoteType): Wps.Field[] {
+  const story = getNoteStoryRange(kind)
+  if (!story) return []
+  const fields: Wps.Field[] = []
+  try {
+    const collection = story.Fields
+    const count = collection.Count
+    for (let i = 1; i <= count; i += 1) {
+      const field = collection.Item(i)
+      if (!field || field.Type !== wps.Enum.wdFieldAddin) continue
+      const parsed = getBanyanFieldCode(field)
+      if (parsed && parsed.kind === "bibliography") fields.push(field)
+    }
+  }
+  catch (error) {
+    logWarn("Field", "Failed to collect bibliography fields in note story.", error)
+  }
+  return fields
+}
+
+/** 尾注 story 里是否已有书目块（文档级全局书目的判定依据）。 */
+export function hasBibliographyInEndnoteStory(): boolean {
+  return collectBibliographyFieldsInNoteStory(NOTE_TYPE_ENDNOTE).length > 0
+}
+
+/** 有 Banyan 尾注引注且尾注渲染在文档末尾（VBA 的 FieldIsEndnoteDocumentMode）。 */
+export function isEndnoteDocumentMode(): boolean {
+  return noteTypeInDocument() === NOTE_TYPE_ENDNOTE && endnoteLocation() === "endOfDocument"
+}
+
+/**
+ * 全局尾注模式：只有尾注 story 里已经放了书目块时才成立。
+ *
+ * 文档末尾尾注不再强制全局：主正文也可以插入按章节/尾部规则解析的书目块，
+ * 与分节末尾尾注使用同一套位置策略（把位置选择权留给用户）。
+ * 尾注 story 在最后一个 note 之后结束，因此那里的书目是文档级全局块，
+ * 忽略 ChapterBreak 与章节级样式覆盖。
+ */
+export function isEndnoteGlobalMode(): boolean {
+  return noteTypeInDocument() === NOTE_TYPE_ENDNOTE && hasBibliographyInEndnoteStory()
+}
+
+/**
+ * 分节尾注模式：有尾注引注、但尾注区没有全局书目块，按章节范围刷新。
+ * 文档末尾尾注在用户插入主正文书目时也走这条路径。
+ */
+export function isEndnoteSectionMode(): boolean {
+  return noteTypeInDocument() === NOTE_TYPE_ENDNOTE && !isEndnoteGlobalMode()
+}
+
+
+/**
+ * 构造发送给后端的 citation context（VBA 的 FieldCitationContext）。
+ *
+ * - in-text：`page` 为引用所在页，不带 `noteType`；
+ * - 脚注：`page` 为引用标记所在页，带 `noteType: "footnote"`；
+ * - 尾注：固定 `page: 0`（兼容哨兵：让按页重编号的旧样式退化为连续编号），带
+ *   `noteType: "endnote"`。
+ */
+export function buildCitationContext(
+  field: Wps.Field,
+  source: CitationSource,
+  id: string,
+  noteType?: NoteType | null,
+): HostCitationContext {
+  const context: HostCitationContext = {
+    id,
+    page: pageNumberForField(field),
+    ...source,
+  }
+  if (noteType === NOTE_TYPE_ENDNOTE) {
+    context.page = 0
+    context.noteType = NOTE_TYPE_ENDNOTE
+  }
+  else if (noteType === NOTE_TYPE_FOOTNOTE) {
+    context.noteType = NOTE_TYPE_FOOTNOTE
+  }
+  return context
+}
+
+function pageNumberForField(field: Wps.Field): number {
+  try {
+    return field.Result.Information(wps.Enum.wdActiveEndPageNumber) as number
+  }
+  catch {
+    return 0
+  }
 }
 
 /**
@@ -930,25 +1306,38 @@ function uniqueCitationId(field: Wps.Field, id: string, seen: Set<string>): stri
   return candidate
 }
 
-export function createNoteCitationAtRange(range: Wps.Range, data: NoteCitation): {
-  note: Wps.Footnote,
+function noteCollectionFor(noteType: NoteType): Wps.Footnotes | Wps.Endnotes {
+  return noteType === NOTE_TYPE_ENDNOTE
+    ? wps.ActiveDocument.Endnotes
+    : wps.ActiveDocument.Footnotes
+}
+
+/** 正文 story 里折叠在 `position` 处的范围（跨 story 时不能用 `ActiveDocument.Range()`）。 */
+function createMainTextCollapsedRange(position: number): Wps.Range {
+  const range = wps.ActiveDocument.Content.Duplicate
+  range.SetRange(position, position)
+  return range
+}
+
+export function createNoteCitationAtRange(
+  range: Wps.Range,
+  data: NoteCitation,
+  noteType: NoteType = NOTE_TYPE_FOOTNOTE,
+): {
+  note: NoteHandle,
   field: Wps.Field,
 } {
   range.Collapse(wps.Enum.wdCollapseEnd)
   const referenceText = data.reference.text.length > 0
     ? data.reference.text
     : undefined
-  const note = wps.ActiveDocument.Footnotes.Add(
-    range,
-    referenceText,
-  )
+  const note = noteCollectionFor(noteType).Add(range, referenceText) as NoteHandle
   if (data.reference.text.length > 0) {
-    const referenceRange = note.Reference
-    applyRichTextStylesToRange(referenceRange, data.reference)
+    applyRichTextStylesToRange(note.Reference, data.reference)
   }
 
-  // 域插进折叠到起点的脚注正文范围（同 VBA）：非折叠范围会把域插到段落标记之后，
-  // 脚注正文就是空的。
+  // 域插进折叠到起点的注释正文范围（同 VBA）：非折叠范围会把域插到段落标记之后，
+  // 注释正文就是空的。
   const textRange = note.Range.Duplicate
   textRange.Collapse(wps.Enum.wdCollapseStart)
   const field = textRange.Fields.Add(
@@ -958,7 +1347,12 @@ export function createNoteCitationAtRange(range: Wps.Range, data: NoteCitation):
     false,
   )
   field.Data = JSON.stringify(data)
-  renderStyledFieldWithData(field, applyNoteCitationStyle, data, data.content)
+  renderStyledFieldWithData(
+    field,
+    (target) => applyNoteCitationStyleForType(target, noteType),
+    data,
+    data.content,
+  )
 
   return {
     note,
@@ -967,9 +1361,10 @@ export function createNoteCitationAtRange(range: Wps.Range, data: NoteCitation):
 }
 
 export function rebuildNoteCitationAtRange(
-  note: Wps.Footnote,
+  note: NoteHandle,
   field: Wps.Field,
   data: NoteCitation,
+  noteType: NoteType = noteTypeFromNote(note),
 ): RebuiltNoteCitation | null {
   try {
     if (!note || !field) return null
@@ -977,7 +1372,7 @@ export function rebuildNoteCitationAtRange(
     const oldData = readFieldData<NoteCitation>(field)
     const oldReference = isNoteCitation(oldData) ? oldData.reference : null
 
-    // 源信息等元数据不影响脚注呈现：仅落入数据即可，不必替换域或脚注。
+    // 源信息等元数据不影响注释呈现：仅落入数据即可，不必替换域或注释。
     if (
       isNoteCitation(oldData)
       && fieldContentEquals(oldData, data)
@@ -989,31 +1384,40 @@ export function rebuildNoteCitationAtRange(
 
     const newReferenceText = data.reference.text
 
-    // 引用标记稳定（含 Word 托管的自动编号）时无需重建脚注：只替换域即可，
+    // 引用标记稳定（含宿主托管的自动编号）时无需重建注释：只替换域即可，
     // 周围的富文本与段落格式都不受影响。
     if (oldReference && richTextEquals(oldReference, data.reference)) {
-      const newField = replaceCitationFieldInNote(note, field, data)
+      const newField = replaceCitationFieldInNote(note, field, data, noteType)
       return newField ? { note, field: newField } : null
     }
 
-    // 自定义引用标记变了就必须新建脚注：复制 FormattedText 时保持新旧脚注同时
-    // 存活，让直接格式与内嵌域先完成转移，再删掉旧脚注。
-    // 钳制同 VBA：越界位置在 WPS 会静默落到 `0-0`，新脚注会插到文档开头。
+    // 自定义引用标记变了就必须新建注释：让新旧注释同时存活，把旧正文整体搬到新
+    // 注释里，再删掉旧注释，用户写下的注释正文因此得以保留。
+    // 钳制同 VBA：越界位置在 WPS 会静默落到 `0-0`，新注释会插到文档开头。
     const insertPosition = clampInsertPosition(note.Reference.End)
-    const insertRange = wps.ActiveDocument.Range().Duplicate
-    insertRange.SetRange(insertPosition, insertPosition)
+    const insertRange = createMainTextCollapsedRange(insertPosition)
     const referenceText = newReferenceText.length > 0 ? newReferenceText : undefined
-    const newNote = wps.ActiveDocument.Footnotes.Add(insertRange, referenceText)
+    const newNote = noteCollectionFor(noteType).Add(insertRange, referenceText) as NoteHandle
     if (newReferenceText.length > 0) {
       applyRichTextStylesToRange(newNote.Reference, data.reference)
     }
-    newNote.Range.FormattedText = note.Range.FormattedText
-    note.Delete()
+    if (!moveNoteBody(note, newNote)) {
+      // 剪贴板偶尔会失效（WPS 会话后段实测）：退化为按文本重建正文。
+      // 只在正文只有引注域时启用；含书目等其它域时回滚，避免丢域。
+      const fallbackField = rebuildNoteBodyFromText(note, newNote, data, noteType)
+      if (!fallbackField) {
+        removeNoteSafely(newNote)
+        return null
+      }
+      removeNoteSafely(note)
+      return { note: newNote, field: fallbackField }
+    }
+    removeNoteSafely(note)
 
     const copiedField = findCitationFieldInNote(newNote)
     const newField = copiedField
-      ? replaceCitationFieldInNote(newNote, copiedField, data)
-      : createCitationFieldAtNoteStart(newNote, data)
+      ? replaceCitationFieldInNote(newNote, copiedField, data, noteType)
+      : createCitationFieldAtNoteStart(newNote, data, noteType)
     return newField ? { note: newNote, field: newField } : null
   }
   catch (error) {
@@ -1022,17 +1426,104 @@ export function rebuildNoteCitationAtRange(
   }
 }
 
+/**
+ * 把旧注释正文搬到新注释。
+ *
+ * WPS 的 `Range.FormattedText` 赋值会把源内容重复插入一遍（脚注/尾注实测都会，
+ * 见 docs/DEVELOPMENT.md 的尾注 API 实测），因此改用剪贴板 Copy/Paste：实测正文、
+ * 内嵌 ADDIN 域、`Field.Data` 与段落结构都能原样复制。剪贴板是全局资源，两步之间
+ * 不能插入其他复制操作。
+ */
+function moveNoteBody(source: NoteHandle, target: NoteHandle): boolean {
+  try {
+    const sourceRange = source.Range
+    const sourceText = String(sourceRange.Text ?? "")
+    // 空正文没有可搬的内容：跳过剪贴板，避免宿主对空范围 Copy 报错。
+    const hasContent = sourceRange.Fields.Count > 0 || sourceText.length > 0
+    if (!hasContent) return true
+
+    const expected = normalizeNoteBodyText(sourceText)
+    // WPS 的剪贴板偶尔会晚一拍：Paste 可能拿到上一次复制的内容，导致域之后的
+    // 用户注释文本丢失。粘贴后按正文文本校验，不一致就清空目标正文重试。
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      sourceRange.Copy()
+      target.Range.Paste()
+      const pasted = normalizeNoteBodyText(String(target.Range.Text ?? ""))
+      if (!expected || pasted.includes(expected)) return true
+    }
+    logWarn("Field", "The note body was not copied completely through the clipboard.")
+    return false
+  }
+  catch (error) {
+    logWarn("Field", "Failed to move note body through the clipboard.", error)
+    return false
+  }
+}
+
+/**
+ * 剪贴板不可用时的降级：按“前缀文本 + 引注域 + 后缀文本”重建注释正文。
+ *
+ * 只处理正文里仅有一个引注域的情况；有额外域（例如并入最后一个尾注的书目块）
+ * 时返回 null，让调用方回滚，避免删除用户内容。格式会退化为纯文本，但保证不丢字。
+ */
+function rebuildNoteBodyFromText(
+  source: NoteHandle,
+  target: NoteHandle,
+  data: NoteCitation,
+  noteType: NoteType,
+): Wps.Field | null {
+  try {
+    if (source.Range.Fields.Count !== 1) return null
+    const sourceField = findCitationFieldInNote(source)
+    if (!sourceField) return null
+
+    const sourceRange = source.Range
+    const prefixRange = sourceRange.Duplicate
+    prefixRange.SetRange(sourceRange.Start, sourceField.Code.Start - 1)
+    const prefix = String(prefixRange.Text ?? "").replace(/\r/g, "")
+    const suffixRange = sourceRange.Duplicate
+    suffixRange.SetRange(sourceField.Result.End + 1, Math.max(sourceField.Result.End + 1, sourceRange.End))
+    const suffix = String(suffixRange.Text ?? "").replace(/\r/g, "")
+
+    const newField = createCitationFieldAtNoteStart(target, data, noteType)
+    if (!newField) return null
+    if (prefix) {
+      const at = newField.Code.Duplicate
+      at.Collapse(wps.Enum.wdCollapseStart)
+      at.InsertAfter(prefix)
+    }
+    if (suffix) {
+      const at = newField.Code.Duplicate
+      at.SetRange(newField.Result.End + 1, newField.Result.End + 1)
+      at.InsertAfter(suffix)
+    }
+    if (suffix && !String(target.Range.Text ?? "").includes(suffix.trim())) {
+      return null
+    }
+    return newField
+  }
+  catch (error) {
+    logWarn("Field", "Failed to rebuild note body by plain text.", error)
+    return null
+  }
+}
+/** 用于剪贴板粘贴后的完整性比对：忽略段落标记与连续空白。 */
+function normalizeNoteBodyText(value: string): string {
+  return value.replace(/\r/g, "").replace(/\s+/g, " ").trim()
+}
+
 function replaceCitationFieldInNote(
-  note: Wps.Footnote,
+  note: NoteHandle,
   field: Wps.Field,
   data: NoteCitation,
+  noteType: NoteType,
 ): Wps.Field | null {
   try {
     const beforeRange = note.Range.Duplicate
     beforeRange.End = field.Result.Start
     removeFieldSafely(field)
 
-    // 脚注正文属于另一个 story：插入坐标要从活动脚注范围推算，而不是用
+    // 注释正文属于另一个 story：插入坐标要从活动注释范围推算，而不是用
     // ActiveDocument.Range()。
     const insertRange = note.Range.Duplicate
     insertRange.SetRange(beforeRange.End, beforeRange.End)
@@ -1043,7 +1534,12 @@ function replaceCitationFieldInNote(
       false,
     )
     newField.Data = JSON.stringify(data)
-    renderStyledFieldWithData(newField, applyNoteCitationStyle, data, data.content)
+    renderStyledFieldWithData(
+      newField,
+      (target) => applyNoteCitationStyleForType(target, noteType),
+      data,
+      data.content,
+    )
     return newField
   }
   catch (error) {
@@ -1052,7 +1548,7 @@ function replaceCitationFieldInNote(
   }
 }
 
-function findCitationFieldInNote(note: Wps.Footnote): Wps.Field | null {
+function findCitationFieldInNote(note: NoteHandle): Wps.Field | null {
   try {
     const fields = note.Range.Fields
     for (let i = 1; i <= fields.Count; i += 1) {
@@ -1069,7 +1565,11 @@ function findCitationFieldInNote(note: Wps.Footnote): Wps.Field | null {
   return null
 }
 
-function createCitationFieldAtNoteStart(note: Wps.Footnote, data: NoteCitation): Wps.Field | null {
+function createCitationFieldAtNoteStart(
+  note: NoteHandle,
+  data: NoteCitation,
+  noteType: NoteType,
+): Wps.Field | null {
   try {
     const insertRange = note.Range.Duplicate
     insertRange.Collapse(wps.Enum.wdCollapseStart)
@@ -1080,7 +1580,12 @@ function createCitationFieldAtNoteStart(note: Wps.Footnote, data: NoteCitation):
       false,
     )
     field.Data = JSON.stringify(data)
-    renderStyledFieldWithData(field, applyNoteCitationStyle, data, data.content)
+    renderStyledFieldWithData(
+      field,
+      (target) => applyNoteCitationStyleForType(target, noteType),
+      data,
+      data.content,
+    )
     return field
   }
   catch (error) {
@@ -1102,9 +1607,12 @@ export function createIntextCitationAtRange(range: Wps.Range, data: IntextCitati
   return field
 }
 
-export function migrateIntextCitationsToNotes(range: Wps.Range): void {
+export function migrateIntextCitationsToNotes(
+  range: Wps.Range,
+  noteType: NoteType = noteTypeInDocument(),
+): void {
   const citations = collectIntextCitationFieldsInRange(range)
-  logInfo("Field", `Migrating ${citations.length} intext citation(s) to note citations.`)
+  logInfo("Field", `Migrating ${citations.length} intext citation(s) to ${noteType} citations.`)
   let converted = 0
   for (let i = citations.length - 1; i >= 0; i -= 1) {
     const { field } = citations[i]
@@ -1125,36 +1633,36 @@ export function migrateIntextCitationsToNotes(range: Wps.Range): void {
     // 插入点在待删域之前取得，删除不会使文档在该点之前变短，无需钳制。
     const insertRange = createCollapsedRange(insertPosition)
     try {
-      const created = createNoteCitationAtRange(insertRange, convertedData)
+      const created = createNoteCitationAtRange(insertRange, convertedData, noteType)
       converted += 1
-      // 创建脚注会把插入点留在脚注里；立即回移到引用之后。
+      // 创建注释会把插入点留在注释 story 里；立即回移到引用之后。
       restoreMainTextAfterNote(created.note)
     }
     catch (error) {
       logWarn("Field", `Failed to create a note citation for ${data.id} during migration.`, error)
     }
   }
-  logInfo("Field", `Migrated ${converted} of ${citations.length} intext citation(s) to note citations.`)
+  logInfo("Field", `Migrated ${converted} of ${citations.length} intext citation(s) to ${noteType} citations.`)
 }
 
 export function migrateNoteCitationsToIntext(range: Wps.Range): void {
-  const citations = collectNoteCitationFootnotesInRange(range)
+  const citations = collectNoteCitationsInRange(range)
   logInfo("Field", `Migrating ${citations.length} note citation(s) to intext citations.`)
   let converted = 0
   for (let i = citations.length - 1; i >= 0; i -= 1) {
-    const { note: footnote, field } = citations[i]
+    const { note, field } = citations[i]
     const data = readFieldData<NoteCitation>(field)
     if (!isNoteCitation(data)) {
       logWarn("Field", "Skipped a note citation without readable data during migration.")
       continue
     }
 
-    // 引用标记只占一个字符，删除脚注不会移动它的起点，无需活动锚点。
-    const insertPosition = footnote.Reference.Start
+    // 引用标记只占一个字符，删除注释不会移动它的起点，无需活动锚点。
+    const insertPosition = note.Reference.Start
     const convertedData = createIntextCitationFromNote(data)
-    removeFootnoteSafely(footnote)
+    removeNoteSafely(note)
 
-    // 插入点取自在脚注引用处，删除脚注会让文档变短，需要钳制（同 VBA）。
+    // 插入点取自在注释引用处，删除注释会让文档变短，需要钳制（同 VBA）。
     const insertRange = createCollapsedRange(clampInsertPosition(insertPosition))
     try {
       createIntextCitationAtRange(insertRange, convertedData)
@@ -1187,8 +1695,20 @@ export function applyIntextCitationStyle(field: Wps.Field): void {
   applyStyleToField(field, getIntextCitationStyleName())
 }
 
-export function applyNoteCitationStyle(field: Wps.Field): void {
+/** 按注释种类套用宿主内置样式：脚注正文 / 尾注正文各有一套。 */
+export function applyNoteCitationStyleForType(field: Wps.Field, noteType: NoteType): void {
+  if (noteType === NOTE_TYPE_ENDNOTE) {
+    ensureBuiltInStyleInQuickStyleGallery(wps.Enum.wdStyleEndnoteReference)
+    ensureBuiltInStyleInQuickStyleGallery(wps.Enum.wdStyleEndnoteText)
+    applyBuiltInStyleToField(field, wps.Enum.wdStyleEndnoteText)
+    return
+  }
   ensureBuiltInStyleInQuickStyleGallery(wps.Enum.wdStyleFootnoteReference)
   ensureBuiltInStyleInQuickStyleGallery(wps.Enum.wdStyleFootnoteText)
   applyBuiltInStyleToField(field, wps.Enum.wdStyleFootnoteText)
+}
+
+/** 兼容包装：默认按脚注处理。 */
+export function applyNoteCitationStyle(field: Wps.Field): void {
+  applyNoteCitationStyleForType(field, NOTE_TYPE_FOOTNOTE)
 }

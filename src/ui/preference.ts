@@ -5,8 +5,10 @@ import { logError } from "../utils/log"
 import {
   asStyleBinding,
   getPreference,
+  normalizeNoteTypePreference,
   normalizeStyleOptions,
   savePreference,
+  type NoteTypePreference,
   type Preference,
   type StyleDialogResult,
 } from "../modules/preference"
@@ -24,6 +26,10 @@ const LABELS_ZH = {
   section: "章节设置",
   syncItems: "刷新时同步条目元数据",
   refreshAll: "刷新全部章节（否则仅当前章节）",
+  noteType: "注释类型",
+  noteTypeAuto: "自动",
+  noteTypeFootnote: "脚注",
+  noteTypeEndnote: "尾注",
   style: "引注样式（Banyan 样式）",
   styleUnset: "未选择样式",
   fetchStyle: "选择...",
@@ -40,6 +46,8 @@ const LABELS_ZH = {
   saveError: "保存设置失败：{message}",
   loadError: "读取设置失败：{message}",
   styleError: "获取样式失败：{message}",
+  noteTypeChanged:
+    "注释类型已切换。Banyan 不会自动转换已有注释；请在 WPS 中使用“转换至尾注/转换至脚注”完成转换，然后刷新文档。",
 }
 
 const LABELS_EN = {
@@ -47,6 +55,10 @@ const LABELS_EN = {
   section: "Section",
   syncItems: "Sync item metadata when refreshing citations",
   refreshAll: "Refresh all chapters (otherwise current chapter only)",
+  noteType: "Note type",
+  noteTypeAuto: "Auto",
+  noteTypeFootnote: "Footnote",
+  noteTypeEndnote: "Endnote",
   style: "Banyan style",
   styleUnset: "No style selected",
   fetchStyle: "Choose...",
@@ -63,6 +75,8 @@ const LABELS_EN = {
   saveError: "Failed to save preference: {message}",
   loadError: "Failed to load preference: {message}",
   styleError: "Failed to fetch style: {message}",
+  noteTypeChanged:
+    "The note type changed. Banyan does not convert existing notes automatically; use WPS's Convert to Endnote/Footnote command, then refresh the document.",
 }
 
 const t = useI10n({
@@ -75,6 +89,7 @@ function createDefaultState(): Preference {
   return {
     syncItems: true,
     refreshAll: true,
+    noteType: "auto",
     style: { id: "", title: "", citationType: "intext-citation", options: {} },
     bibliographyTitleStyle: t("preferenceUi.defaultBibliographyTitleStyle"),
     bibliographyEntryStyle: t("preferenceUi.defaultBibliographyEntryStyle"),
@@ -84,6 +99,7 @@ function createDefaultState(): Preference {
 const state: Preference = {
   syncItems: true,
   refreshAll: true,
+  noteType: "auto",
   style: { id: "", title: "", citationType: "intext-citation", options: {} },
   bibliographyTitleStyle: "",
   bibliographyEntryStyle: "",
@@ -93,6 +109,7 @@ function resetStateToDefaults(): void {
   const defaultState = createDefaultState()
   state.syncItems = defaultState.syncItems
   state.refreshAll = defaultState.refreshAll
+  state.noteType = defaultState.noteType
   state.style = defaultState.style
   state.extraSource = undefined
   state.bibliographyTitleStyle = defaultState.bibliographyTitleStyle
@@ -104,12 +121,16 @@ type OptionKey = "syncItems" | "refreshAll"
 let currentThemeMode: ThemeMode | null = null
 let themeChannel: BroadcastChannel | null = null
 let initialStyle: Preference["style"] | undefined
+// 打开对话框时的注释类型：保存时据此判断是否需要提示用户转换已有注释。
+let initialNoteType: NoteTypePreference = "auto"
 // 章节 Word 样式名的初始值：保存时只有真的改名了才需要重新套用。
 let initialBibliographyStyles: { title: string; entry: string } | null = null
 
 let nodes!: {
   global: HTMLHeadingElement
   section: HTMLHeadingElement
+  noteTypeLabel: HTMLDivElement
+  noteType: HTMLSelectElement
   styleLabel: HTMLDivElement
   styleTitle: HTMLInputElement
   fetchStyleBtn: HTMLButtonElement
@@ -129,6 +150,8 @@ function initializeNodes() {
   nodes = {
     global: document.getElementById("global-title") as HTMLHeadingElement,
     section: document.getElementById("chapter-title") as HTMLHeadingElement,
+    noteTypeLabel: document.getElementById("note-type-label") as HTMLDivElement,
+    noteType: document.getElementById("note-type") as HTMLSelectElement,
     styleLabel: document.getElementById("style-label") as HTMLDivElement,
     styleTitle: document.getElementById("style-title") as HTMLInputElement,
     fetchStyleBtn: document.getElementById("fetch-style-btn") as HTMLButtonElement,
@@ -222,6 +245,7 @@ function renderLabels() {
   nodes.section.textContent = t("preferenceUi.section")
   optionNodes.syncItems.label = t("preferenceUi.syncItems")
   optionNodes.refreshAll.label = t("preferenceUi.refreshAll")
+  nodes.noteTypeLabel.textContent = t("preferenceUi.noteType")
   nodes.styleLabel.textContent = t("preferenceUi.style")
   nodes.fetchStyleBtn.textContent = t("preferenceUi.fetchStyle")
   nodes.bibTitleStyleLabel.textContent = t("preferenceUi.bibTitleStyle")
@@ -234,13 +258,36 @@ function renderLabels() {
   nodes.cancelBtn.textContent = t("preferenceUi.cancel")
 }
 
+function populateNoteTypeOptions(): void {
+  const options: Array<{ value: NoteTypePreference; label: string }> = [
+    { value: "auto", label: t("preferenceUi.noteTypeAuto") },
+    { value: "footnote", label: t("preferenceUi.noteTypeFootnote") },
+    { value: "endnote", label: t("preferenceUi.noteTypeEndnote") },
+  ]
+  for (const option of options) {
+    const item = document.createElement("option")
+    item.value = option.value
+    item.textContent = option.label
+    nodes.noteType.appendChild(item)
+  }
+}
+
 function renderState() {
   optionNodes.syncItems.checked = state.syncItems
   optionNodes.refreshAll.checked = state.refreshAll
+  nodes.noteType.value = state.noteType
+  updateNoteTypeControls()
   nodes.styleTitle.value = state.style?.title ?? ""
   nodes.styleTitle.placeholder = t("preferenceUi.styleUnset")
   nodes.bibTitleStyle.value = state.bibliographyTitleStyle
   nodes.bibEntryStyle.value = state.bibliographyEntryStyle
+}
+
+// 注释类型只对 note 引注有意义：与 Word 的 frmSettings 一致，非 note-citation 样式下禁用。
+function updateNoteTypeControls(): void {
+  const enabled = state.style?.citationType === "note-citation"
+  nodes.noteType.disabled = !enabled
+  nodes.noteTypeLabel.classList.toggle("is-disabled", !enabled)
 }
 
 function bindOptionEvents() {
@@ -249,6 +296,9 @@ function bindOptionEvents() {
   })
   optionNodes.refreshAll.addEventListener("change", () => {
     state.refreshAll = optionNodes.refreshAll.checked
+  })
+  nodes.noteType.addEventListener("change", () => {
+    state.noteType = normalizeNoteTypePreference(nodes.noteType.value)
   })
 }
 
@@ -261,6 +311,7 @@ async function loadPreference() {
     }
 
     initialStyle = cloneStyle(pref.style)
+    initialNoteType = normalizeNoteTypePreference(pref.noteType)
     initialBibliographyStyles = {
       title: pref.bibliographyTitleStyle,
       entry: pref.bibliographyEntryStyle,
@@ -268,6 +319,7 @@ async function loadPreference() {
 
     state.syncItems = pref.syncItems
     state.refreshAll = pref.refreshAll
+    state.noteType = initialNoteType
     state.style = pref.style
     state.bibliographyTitleStyle = pref.bibliographyTitleStyle
     state.bibliographyEntryStyle = pref.bibliographyEntryStyle
@@ -317,6 +369,7 @@ async function saveAndClose() {
   try {
     state.syncItems = optionNodes.syncItems.checked
     state.refreshAll = optionNodes.refreshAll.checked
+    state.noteType = normalizeNoteTypePreference(nodes.noteType.value)
     state.bibliographyTitleStyle = nodes.bibTitleStyle.value.trim()
     state.bibliographyEntryStyle = nodes.bibEntryStyle.value.trim()
     const previousStyle = cloneStyle(initialStyle)
@@ -324,10 +377,15 @@ async function saveAndClose() {
       && (initialBibliographyStyles.title !== state.bibliographyTitleStyle
         || initialBibliographyStyles.entry !== state.bibliographyEntryStyle)
     savePreference(state)
+    // noteType 是全局偏好，只影响后续新建的注释，不触发文档重排；样式变化才刷新。
     await refreshForStyleChange(previousStyle, state.style)
     if (bibliographyStylesChanged) {
       // 只是改名：把新样式名套到当前章节的书目域即可，不需要重渲染内容。
       await applyChapterBibliographyStyles(state)
+    }
+    if (state.noteType !== initialNoteType) {
+      // 在关闭前的对话框内提示。若放到关闭后由主窗口弹框，会额外阻塞主窗口（VBA 的做法）。
+      alert(t("preferenceUi.noteTypeChanged"))
     }
     disposeThemeSync()
     window.close()
@@ -361,6 +419,7 @@ function initialize() {
   setupThemeSync()
   resetStateToDefaults()
   renderLabels()
+  populateNoteTypeOptions()
   renderState()
   bindOptionEvents()
   bindEvents()

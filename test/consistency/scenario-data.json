@@ -1,0 +1,260 @@
+{
+	"schemaVersion": 2,
+	"fixtureText": "Banyan consistency fixture. ",
+	"styles": {
+		"bibliographyTitle": "文献列表标题",
+		"bibliographyEntry": "文献列表题录"
+	},
+	"noteAnnotations": {
+		"footnote": " 用户批注：脚注正文保留",
+		"endnote": " 用户批注：尾注正文保留"
+	},
+	"intextCitation": {
+		"id": "consistency-intext-1",
+		"type": "intext-citation",
+		"source": {
+			"cites": [],
+			"params": {}
+		},
+		"content": {
+			"text": "(Zhang, 2020, p. 37)",
+			"marks": [
+				{
+					"type": "italic",
+					"start": 1,
+					"end": 6,
+					"value": true
+				},
+				{
+					"type": "bold",
+					"start": 8,
+					"end": 12,
+					"value": true
+				},
+				{
+					"type": "color",
+					"start": 0,
+					"end": 20,
+					"value": "#c00000"
+				},
+				{
+					"type": "script",
+					"start": 14,
+					"end": 15,
+					"value": "superscript"
+				},
+				{
+					"type": "link",
+					"start": 0,
+					"end": 20,
+					"value": "banyan://entry/consistency-entry-1"
+				}
+			]
+		}
+	},
+	"noteCitationFootnote": {
+		"id": "consistency-note-footnote-1",
+		"type": "note-citation",
+		"source": {
+			"cites": [],
+			"params": {}
+		},
+		"content": {
+			"text": "Zhou, J. Self-Efficacy, 2003, pp. 37-38.",
+			"marks": [
+				{
+					"type": "italic",
+					"start": 9,
+					"end": 22,
+					"value": true
+				}
+			]
+		},
+		"reference": {
+			"text": "1",
+			"marks": []
+		}
+	},
+	"noteCitationEndnote": {
+		"id": "consistency-note-endnote-1",
+		"type": "note-citation",
+		"source": {
+			"cites": [],
+			"params": {}
+		},
+		"content": {
+			"text": "Zhou, J. Self-Efficacy, 2003, pp. 37-38.",
+			"marks": [
+				{
+					"type": "italic",
+					"start": 9,
+					"end": 22,
+					"value": true
+				}
+			]
+		},
+		"reference": {
+			"text": "1",
+			"marks": []
+		}
+	},
+	"noteCitationFootnoteRebuilt": {
+		"id": "consistency-note-footnote-1",
+		"type": "note-citation",
+		"source": {
+			"cites": [],
+			"params": {}
+		},
+		"content": {
+			"text": "Zhou, J. Self-Efficacy, 2003, pp. 37-38.",
+			"marks": [
+				{
+					"type": "italic",
+					"start": 9,
+					"end": 22,
+					"value": true
+				}
+			]
+		},
+		"reference": {
+			"text": "[42]",
+			"marks": []
+		}
+	},
+	"bibliographyLines": [
+		{
+			"id": "consistency-bib-title",
+			"type": "bibliography-title",
+			"content": {
+				"text": "参考文献",
+				"marks": []
+			}
+		},
+		{
+			"id": "consistency-entry-1",
+			"type": "bibliography-entry",
+			"content": {
+				"text": "[1] Zhang, S. Self-efficacy. 2020.",
+				"marks": [
+					{
+						"type": "italic",
+						"start": 4,
+						"end": 9,
+						"value": true
+					}
+				]
+			}
+		},
+		{
+			"id": "consistency-entry-2",
+			"type": "bibliography-entry",
+			"content": {
+				"text": "[2] Zhou, J. Current directions. 2003.",
+				"marks": []
+			}
+		}
+	],
+	"endnoteCitationsForF": [
+		{
+			"id": "consistency-f-endnote-1",
+			"type": "note-citation",
+			"source": {
+				"cites": [],
+				"params": {}
+			},
+			"content": {
+				"text": "Zhang, S. Self-efficacy, 2020, p. 12.",
+				"marks": []
+			},
+			"reference": {
+				"text": "1",
+				"marks": []
+			}
+		},
+		{
+			"id": "consistency-f-endnote-2",
+			"type": "note-citation",
+			"source": {
+				"cites": [],
+				"params": {}
+			},
+			"content": {
+				"text": "Zhou, J. Current directions, 2003, p. 45.",
+				"marks": []
+			},
+			"reference": {
+				"text": "2",
+				"marks": []
+			}
+		}
+	],
+	"bibliographyLinesInEndnoteStory": [
+		{
+			"id": "consistency-endnote-bib-title",
+			"type": "bibliography-title",
+			"content": {
+				"text": "尾注区参考文献",
+				"marks": []
+			}
+		},
+		{
+			"id": "consistency-endnote-entry-1",
+			"type": "bibliography-entry",
+			"content": {
+				"text": "[1] Zhang, S. Self-efficacy. 2020.",
+				"marks": [
+					{
+						"type": "italic",
+						"start": 4,
+						"end": 9,
+						"value": true
+					}
+				]
+			}
+		},
+		{
+			"id": "consistency-endnote-entry-2",
+			"type": "bibliography-entry",
+			"content": {
+				"text": "[2] Zhou, J. Current directions. 2003.",
+				"marks": []
+			}
+		}
+	],
+	"zoteroCitations": {
+		"footnote": "ZOTERO_ITEM CSL_CITATION {\"citationID\":\"consistency-zotero-footnote-1\",\"properties\":{\"formattedCitation\":\"(Zotero, 2020)\"},\"citationItems\":[],\"schema\":\"https://github.com/citation-style-language/schema/raw/master/csl-citation.json\"}",
+		"endnote": "ZOTERO_ITEM CSL_CITATION {\"citationID\":\"consistency-zotero-endnote-1\",\"properties\":{\"formattedCitation\":\"(Zotero, 2020)\"},\"citationItems\":[],\"schema\":\"https://github.com/citation-style-language/schema/raw/master/csl-citation.json\"}"
+	},
+	"noteCitationConvertedFootnote": {
+		"id": "consistency-convert-footnote-1",
+		"type": "note-citation",
+		"source": {
+			"cites": [],
+			"params": {}
+		},
+		"content": {
+			"text": "Zotero, 2020, p. 8.",
+			"marks": []
+		},
+		"reference": {
+			"text": "1",
+			"marks": []
+		}
+	},
+	"noteCitationConvertedEndnote": {
+		"id": "consistency-convert-endnote-1",
+		"type": "note-citation",
+		"source": {
+			"cites": [],
+			"params": {}
+		},
+		"content": {
+			"text": "Zotero, 2020, p. 9.",
+			"marks": []
+		},
+		"reference": {
+			"text": "1",
+			"marks": []
+		}
+	}
+}

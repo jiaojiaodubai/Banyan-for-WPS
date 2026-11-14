@@ -348,10 +348,27 @@ function unlinkBanyanFields(): UnlinkStats {
     }
   }
 
-  const footnotes = wps.ActiveDocument.Footnotes
-  for (let i = footnotes.Count; i >= 1; i -= 1) {
-    const footnote = footnotes.Item(i)
-    const fields = footnote.Range.Fields
+  // 脚注与尾注共用同一套解除链接逻辑：两种注释正文都是独立 story，域定位方式一致。
+  unlinkNoteFields(wps.ActiveDocument.Footnotes, stats)
+  // 旧版 WPS 可能没有 Endnotes API：失败只影响尾注，不能让定稿整体中断。
+  try {
+    unlinkNoteFields(wps.ActiveDocument.Endnotes, stats)
+  }
+  catch (error) {
+    logWarn("Finalize", "Failed to unlink endnote fields; the host may not support endnotes.", error)
+  }
+
+  return stats
+}
+
+/** 解除一个注释集合（脚注或尾注）里的 Banyan 域；倒序遍历避免索引漂移。 */
+function unlinkNoteFields(
+  notes: Wps.Footnotes | Wps.Endnotes,
+  stats: UnlinkStats,
+): void {
+  for (let i = notes.Count; i >= 1; i -= 1) {
+    const note = notes.Item(i)
+    const fields = note.Range.Fields
     for (let j = fields.Count; j >= 1; j -= 1) {
       const field = fields.Item(j)
       const action = getFinalizeAction(field)
@@ -367,8 +384,6 @@ function unlinkBanyanFields(): UnlinkStats {
       }
     }
   }
-
-  return stats
 }
 
 export async function onFinalizeEvent(): Promise<void> {
