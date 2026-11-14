@@ -4,36 +4,63 @@ import { withProgress } from "../utils/progress"
 import { withBatchUpdate } from "../utils/batch-update"
 import {
   FIELD_PLACEHOLDER_COLOR,
+  NOTE_TYPE_ENDNOTE,
+  NOTE_TYPE_FOOTNOTE,
   addBookmarkToField,
   applyStyleToField,
   asStyleIdentifier,
   bibliographyFieldCode,
+  buildCitationContext,
+  collectAllNoteCitations,
+  collectBibliographyFieldsInNoteStory,
+  collectIntextCitationFieldsInRange,
+  collectNoteCitationsInRange,
+  duplicateRangeLike,
   fieldContentEquals,
   fieldHasCodeKind,
   getBanyanFieldCode,
   getBibliographyBookmarkName,
   getBibliographyLineId,
+  getNoteStoryRange,
   getWholeFieldRange,
   isBibliographyEntry,
   isBibliographyTitle,
+  isEndnoteGlobalMode,
   isIntextCitation,
   isNoteCitation,
+  noteTypeFromStoryType,
+  noteTypeInDocument,
   readFieldData,
   readFieldDataWithText,
   removeFieldSafely,
   renderStyledFieldWithData,
 } from "../utils/field"
-import type { BibliographyTitle, CitationContext, BibliographyLine, IntextCitation, NoteCitation } from "../typings/style"
-import { getPreference, asStyleBinding, savePreference } from "./preference"
-import { getUpdateRange } from "./chapter-break"
+import type {
+  HostCitationContext,
+  NoteCitationFieldPair,
+  NoteType,
+} from "../utils/field"
+import type { BibliographyLine, BibliographyTitle, IntextCitation, NoteCitation } from "../typings/style"
+import type { Preference } from "./preference"
+import { getDocumentPreference, getPreference, asStyleBinding, savePreference } from "./preference"
+import type { NoteBibliographyScope } from "./chapter-break"
+import { getNoteBibliographyScope, getUpdateRange, getUpdateRangeForSelection } from "./chapter-break"
 import { logError, logWarn } from "../utils/log"
 
 const BIBLIOGRAPHY_MESSAGE_ZH = {
-  notInMainText: "参考文献表只能插入在主文档正文中。",
+  wrongStory: "参考文献表只能插入正文，或（尾注文档）尾注区域中。",
+  insertInEndnoteArea:
+    "本文档的尾注位于文档末尾。请把光标放在最后一个尾注之后（尾注区域），再插入参考文献表。",
   multipleFields: "检测到多个域，请只选择一个书目条目域或将光标放在要插入书目的位置。",
   notBanyanBibliographyEntry: "请选择 Banyan 创建的书目条目域。",
   noStyle: "请先在设置中选择引用样式。",
   noCitationInRange: "当前章节没有检测到引注，请先添加引注。",
+  scopeUnknown: "无法解析参考文献表的收集范围。",
+  scopeNoChapterBreak:
+    "请先插入 Banyan 章节分隔符：小节末尾尾注的参考文献范围由章节分隔符界定。",
+  scopeAmbiguousSections:
+    "当前章节范围内有 {count} 个 Word 小节包含尾注引注。请在小节边界插入 Banyan 章节分隔符后再插入。",
+  endnoteStoryMissing: "文档没有尾注区域，无法在尾注之后插入参考文献表。",
   refreshFailed: "获取参考文献表数据失败。",
   bibliographyFailed: "编辑参考文献条目失败。",
   invalidBibliographyLine: "服务器返回的书目数据无效。",
@@ -43,16 +70,25 @@ const BIBLIOGRAPHY_MESSAGE_ZH = {
 }
 
 const BIBLIOGRAPHY_MESSAGE_EN = {
-  notInMainText: "Bibliography can only be inserted in the main text story.",
+  wrongStory:
+    "A bibliography can only be inserted in the main text or, for endnotes, in the endnote area.",
+  insertInEndnoteArea:
+    "This document's endnotes are at the end of the document. Place the cursor after the last endnote (in the endnote area) and insert the bibliography there.",
   multipleFields:
     "Multiple fields detected. Select only one bibliography entry field or place the cursor where you want to insert bibliography.",
   notBanyanBibliographyEntry: "Please select a Banyan created bibliography entry field.",
   noStyle: "Please set citation style in Preferences first.",
   noCitationInRange: "No citation was found in the current section. Please add citations first.",
+  scopeUnknown: "Could not resolve the bibliography scope.",
+  scopeNoChapterBreak:
+    "Insert a Banyan chapter break first: the endnote bibliography scope is delimited by chapter breaks.",
+  scopeAmbiguousSections:
+    "This chapter range contains {count} Word sections with endnote citations. Insert a Banyan chapter break at the section boundary and try again.",
+  endnoteStoryMissing: "The document has no endnote area to insert the bibliography into.",
   refreshFailed: "Failed to fetch bibliography data.",
   bibliographyFailed: "Failed to edit bibliography entry.",
   invalidBibliographyLine: "Invalid bibliography data returned by server.",
-  error: "An error occurred while handling bibliography: {{message}}",
+  error: "An error occurred while handling bibliography: {message}",
   progressReason: "Processing bibliography...",
   styleProgressReason: "Applying bibliography styles...",
 }
@@ -94,100 +130,15 @@ function createPendingBibliographyLine(): BibliographyTitle {
 
 export async function onBibliographyEvent(): Promise<void> {
   try {
-    if (wps.Selection.StoryType !== wps.Enum.wdMainTextStory) {
-      alert(t("bibliography.notInMainText"))
-      return
-    }
-    const pref = await getPreference()
-    if (!pref) {
-      alert(t("bibliography.noStyle"))
-      return
-    }
-    const style = pref.style
     const mode = getActionMode()
     if (!mode) {
       return
     }
-    const updateRange = getUpdateRange()
-    const contexts = collectCitationContexts(updateRange)
-    if (contexts.length === 0) {
-      alert(t("bibliography.noCitationInRange"))
+    if (mode.type === "edit") {
+      await editBibliographyEntry(mode.field)
       return
     }
-    if (mode.type === "add") {
-      const insertRange = mode.range.Duplicate
-      let pendingField: Wps.Field | null = createPendingBibliographyField(insertRange, pref)
-      try {
-        await withProgress(t("bibliography.progressReason"), async () => {
-          const response = await request("refresh", {
-            documentId: getDocumentId(),
-            style: asStyleBinding(style),
-            contexts,
-            syncItems: pref.syncItems,
-          })
-          if (!response) {
-            removeFieldSafely(pendingField)
-            pendingField = null
-            alert(t("bibliography.refreshFailed"))
-            return
-          }
-          const lines = response.bibliography.filter((line) =>
-            isBibliographyTitle(line) || isBibliographyEntry(line),
-          )
-          if (lines.length === 0) {
-            removeFieldSafely(pendingField)
-            pendingField = null
-            alert(t("bibliography.invalidBibliographyLine"))
-            return
-          }
-          const inPlaceResult = updateBibliographyInPlace(updateRange, lines, pref)
-          if (inPlaceResult === null) {
-            deleteExistingBibliography(updateRange)
-            insertBibliography(insertRange, lines, pref)
-          }
-          pendingField = null
-        })
-      }
-      catch (error) {
-        removeFieldSafely(pendingField)
-        throw error
-      }
-      return
-    }
-    const currentLine = readFieldData(mode.field)
-    if (!isBibliographyEntry(currentLine)) {
-      alert(t("bibliography.notBanyanBibliographyEntry"))
-      return
-    }
-    const response = await request("bibliography", {
-      documentId: getDocumentId(),
-      style: asStyleIdentifier(style),
-      line: currentLine,
-      extraSource: pref.extraSource,
-    })
-    if (!response) {
-      alert(t("bibliography.bibliographyFailed"))
-      return
-    }
-    if (!isBibliographyEntry(response.line)) {
-      alert(t("bibliography.invalidBibliographyLine"))
-      return
-    }
-    const contentChanged = !fieldContentEquals(currentLine, response.line)
-    mode.field.Data = JSON.stringify(response.line)
-    if (contentChanged) {
-      renderStyledFieldWithData(
-        mode.field,
-        (field) => applyStyleToField(field, pref.bibliographyEntryStyle, "paragraph"),
-        response.line,
-        response.line.content,
-      )
-    }
-    addBookmarkToField(mode.field, getBibliographyBookmarkName(response.line.id))
-    await savePreference({
-      ...pref,
-      extraSource: response.extraSource,
-    })
+    await addBibliography(mode.range)
   }
   catch (error) {
     logError("Bibliography", "Failed to handle bibliography event.", error)
@@ -200,6 +151,248 @@ function getErrorMessage(error: unknown): string {
     return error.message
   }
   return String(error)
+}
+
+/**
+ * 编辑一条已有书目题录。尾注区（全局块）属于文档级书目：该处条目的偏好取
+ * 全局文档偏好，不带章节覆盖。
+ */
+async function editBibliographyEntry(field: Wps.Field): Promise<void> {
+  const inEndnoteStory = field.Result.StoryType === wps.Enum.wdEndnotesStory
+  const pref = inEndnoteStory ? getDocumentPreference() : await getPreference()
+  if (!pref) {
+    alert(t("bibliography.noStyle"))
+    return
+  }
+  const style = pref.style
+  const currentLine = readFieldData(field)
+  if (!isBibliographyEntry(currentLine)) {
+    alert(t("bibliography.notBanyanBibliographyEntry"))
+    return
+  }
+  const response = await request("bibliography", {
+    documentId: getDocumentId(),
+    style: asStyleIdentifier(style),
+    line: currentLine,
+    extraSource: pref.extraSource,
+  })
+  if (!response) {
+    alert(t("bibliography.bibliographyFailed"))
+    return
+  }
+  if (!isBibliographyEntry(response.line)) {
+    alert(t("bibliography.invalidBibliographyLine"))
+    return
+  }
+  const contentChanged = !fieldContentEquals(currentLine, response.line)
+  field.Data = JSON.stringify(response.line)
+  if (contentChanged) {
+    renderStyledFieldWithData(
+      field,
+      (target) => applyStyleToField(target, pref.bibliographyEntryStyle, "paragraph"),
+      response.line,
+      response.line.content,
+    )
+  }
+  addBookmarkToField(field, getBibliographyBookmarkName(response.line.id))
+  await savePreference({
+    ...pref,
+    extraSource: response.extraSource,
+  })
+}
+
+/**
+ * 插入书目（主文档 story）。
+ *
+ * story 策略（对应 VBA BibliographyAction）：
+ * - 脚注 story：永远拒绝；
+ * - 尾注 story：文档级“尾注之后”的全局书目；
+ * - 主正文：脚注 / in-text 模式按章节范围收集；分节末尾尾注模式按 strict
+ *   ChapterBreak 范围收集；文档末尾尾注模式拒绝（应插到尾注区）。
+ */
+async function addBibliography(insertRange: Wps.Range): Promise<void> {
+  const storyType = wps.Selection.StoryType
+  const inEndnoteStory = storyType === wps.Enum.wdEndnotesStory
+  if (!inEndnoteStory && storyType !== wps.Enum.wdMainTextStory) {
+    // 脚注 story 与页眉/页脚/文本框等其它 story 都不能插入书目。
+    alert(t("bibliography.wrongStory"))
+    return
+  }
+
+  const isEndnote = noteTypeInDocument() === NOTE_TYPE_ENDNOTE
+  if (inEndnoteStory) {
+    if (!isEndnote) {
+      alert(t("bibliography.wrongStory"))
+      return
+    }
+    await addEndnoteGlobalBibliography()
+    return
+  }
+
+
+  const pref = await getPreference()
+  if (!pref) {
+    alert(t("bibliography.noStyle"))
+    return
+  }
+
+  let updateRange: Wps.Range
+  let contexts: HostCitationContext[]
+  if (isEndnote) {
+    // 分节末尾尾注：strict ChapterBreak 规则决定这个主正文块覆盖哪个 Word 小节。
+    const scope = getNoteBibliographyScope(insertRange.Start)
+    if (scope.status !== "ok" || !scope.chapterRange) {
+      alert(getScopeErrorMessage(scope))
+      return
+    }
+    updateRange = scope.chapterRange
+    contexts = collectScopeCitationContexts(scope)
+  }
+  else {
+    updateRange = getUpdateRange()
+    contexts = collectCitationContexts(updateRange)
+  }
+
+  if (contexts.length === 0) {
+    alert(t("bibliography.noCitationInRange"))
+    return
+  }
+
+  await withProgress(
+    t("bibliography.progressReason"),
+    () => addBibliographyBlock(insertRange, updateRange, contexts, pref),
+  )
+}
+
+function getScopeErrorMessage(scope: NoteBibliographyScope): string {
+  switch (scope.status) {
+    case "noChapterBreak":
+      return t("bibliography.scopeNoChapterBreak")
+    case "ambiguousSections":
+      return t("bibliography.scopeAmbiguousSections", { count: scope.sectionCount ?? 0 })
+    case "noCitations":
+      return t("bibliography.noCitationInRange")
+    default:
+      return t("bibliography.scopeUnknown")
+  }
+}
+
+/**
+ * 主正文书目插入：先建占位域给出视觉反馈，请求成功后删除范围内的旧书目并插入新块。
+ *
+ * 与 VBA 一致：插入是“删旧块 + 写新块”，不做单块 diff —— 范围里可能同时存在多个
+ * 块或用户内容，按单块索引删改会把块间内容一起删掉。
+ */
+async function addBibliographyBlock(
+  insertRange: Wps.Range,
+  updateRange: Wps.Range,
+  contexts: HostCitationContext[],
+  pref: Preference,
+): Promise<void> {
+  let pendingField: Wps.Field | null = createPendingBibliographyField(insertRange, pref)
+  try {
+    const response = await request("refresh", {
+      documentId: getDocumentId(),
+      style: asStyleBinding(pref.style),
+      contexts,
+      syncItems: pref.syncItems,
+    })
+    if (!response) {
+      removeFieldSafely(pendingField)
+      pendingField = null
+      alert(t("bibliography.refreshFailed"))
+      return
+    }
+    const lines = response.bibliography.filter((line) =>
+      isBibliographyTitle(line) || isBibliographyEntry(line),
+    )
+    if (lines.length === 0) {
+      removeFieldSafely(pendingField)
+      pendingField = null
+      alert(t("bibliography.invalidBibliographyLine"))
+      return
+    }
+    // 占位域先移除：它可能离旧书目块很远，留着会让“首域到末域”的一次性删除
+    // 跨越两者之间的用户内容。
+    removeFieldSafely(pendingField)
+    pendingField = null
+    // 旧块删除后 `insertRange`（live range）仍指向用户要插入的位置。
+    deleteExistingBibliography(updateRange)
+    insertBibliography(insertRange, lines, pref)
+    // 主正文块生效即切换为“章节级书目”模型：注释 story 里的旧块不再有效。
+    deleteBibliographyFieldsInNoteStories()
+  }
+  catch (error) {
+    removeFieldSafely(pendingField)
+    throw error
+  }
+}
+
+/**
+ * 尾注区全局书目（对应 VBA AddEndnoteGlobalBibliography）。
+ *
+ * 尾注 story 在最后一个尾注之后结束，因此这里的块是文档级书目：忽略 ChapterBreak
+ * 与章节级样式覆盖，使用全局文档偏好。宿主把末尾插入的段落算进最后一个 note，
+ * 这是已知宿主限制，接受。
+ *
+ * 顺序约束：必须请求成功且插入目标存在之后才删除旧块，避免请求失败/没有尾注区时
+ * 丢掉文档里已有的书目。
+ */
+async function addEndnoteGlobalBibliography(): Promise<void> {
+  const pref = getDocumentPreference()
+  if (!pref) {
+    alert(t("bibliography.noStyle"))
+    return
+  }
+
+  await withProgress(t("bibliography.progressReason"), async () => {
+    const contexts = collectNotePairContexts(collectAllNoteCitations())
+    if (contexts.length === 0) {
+      alert(t("bibliography.noCitationInRange"))
+      return
+    }
+    const response = await request("refresh", {
+      documentId: getDocumentId(),
+      style: asStyleBinding(pref.style),
+      contexts,
+      syncItems: pref.syncItems,
+    })
+    if (!response) {
+      alert(t("bibliography.refreshFailed"))
+      return
+    }
+    const lines = response.bibliography.filter((line) =>
+      isBibliographyTitle(line) || isBibliographyEntry(line),
+    )
+    if (lines.length === 0) {
+      alert(t("bibliography.invalidBibliographyLine"))
+      return
+    }
+
+    // 目标校验必须在删除旧块之前完成：没有尾注 story 时不能清空文档。
+    if (!getNoteStoryRange(NOTE_TYPE_ENDNOTE)) {
+      alert(t("bibliography.endnoteStoryMissing"))
+      return
+    }
+
+    // 切换为全局模型：主正文与注释 story 里都不能再有书目块。
+    deleteExistingBibliography(wps.ActiveDocument.Content)
+    deleteBibliographyFieldsInNoteStories()
+
+    // 删除可能缩短了 story，重新取末尾；宿主实测：story 末尾是 story.End - 1。
+    const story = getNoteStoryRange(NOTE_TYPE_ENDNOTE)
+    if (!story) {
+      return
+    }
+    const tail = duplicateRangeLike(story, story.End - 1, story.End - 1)
+    tail.InsertParagraphAfter()
+    const refreshed = getNoteStoryRange(NOTE_TYPE_ENDNOTE)
+    if (!refreshed) {
+      return
+    }
+    const insertRange = duplicateRangeLike(refreshed, refreshed.End - 1, refreshed.End - 1)
+    insertBibliography(insertRange, lines, pref)
+  })
 }
 
 function getActionMode(): ActionMode | null {
@@ -228,61 +421,73 @@ function getActionMode(): ActionMode | null {
   }
 }
 
-function collectCitationContexts(range: Wps.Range): CitationContext[] {
-  const contexts = new Map<string, CitationContext>()
+// --- 引注 context 收集 -----------------------------------------------------
 
-  // 与收集器一致：只按域代码分类，命中后才读数据；集合与计数只取一次。
-  const fields = range.Fields
-  const fieldCount = fields.Count
-  for (let i = 1; i <= fieldCount; i += 1) {
-    const field = fields.Item(i)
-    if (field.Type !== wps.Enum.wdFieldAddin) {
-      continue
-    }
-    const parsed = getBanyanFieldCode(field)
-    if (!parsed || parsed.kind !== "citation" || parsed.id.length === 0) {
-      continue
-    }
-    const data = readFieldData<IntextCitation>(field)
-    if (!data || !isIntextCitation(data)) {
-      continue
-    }
-    const page = field.Result.Information(wps.Enum.wdActiveEndPageNumber) as number
-    contexts.set(parsed.id, {
-      id: parsed.id,
-      page,
-      ...data.source,
-    })
-  }
-
-  const footnotes = range.Footnotes
-  const noteCount = footnotes.Count
-  for (let i = 1; i <= noteCount; i += 1) {
-    const note = footnotes.Item(i)
-    if (note.Range.Fields.Count === 0) {
-      continue
-    }
-    const field = note.Range.Fields.Item(1)
-    if (!field || field.Type !== wps.Enum.wdFieldAddin) {
-      continue
-    }
-    const parsed = getBanyanFieldCode(field)
-    if (!parsed || parsed.kind !== "citation" || parsed.id.length === 0) {
-      continue
-    }
-    const data = readFieldData<NoteCitation>(field)
-    if (!data || !isNoteCitation(data)) {
-      continue
-    }
-    const page = field.Result.Information(wps.Enum.wdActiveEndPageNumber) as number
-    contexts.set(parsed.id, {
-      id: parsed.id,
-      page,
-      ...data.source,
-    })
-  }
-  return [...contexts.values()]
+/**
+ * 收集某个主正文范围内的 context：范围内的正文引注 + 范围内的脚注/尾注引注。
+ * 与 VBA 的 CollectCitationContexts 一致，同一 id 后出现者覆盖（并排到最后）。
+ */
+function collectCitationContexts(range: Wps.Range): HostCitationContext[] {
+  const byId = new Map<string, HostCitationContext>()
+  addIntextContexts(range, byId)
+  addNotePairContexts(collectNoteCitationsInRange(range), byId)
+  return [...byId.values()]
 }
+
+/**
+ * strict 章节范围的 context（对应 VBA CollectScopeCitationContexts）：
+ * 章节范围内的正文引注 + strict 规则解析出的单个 Word 小节里的尾注引注。
+ */
+function collectScopeCitationContexts(scope: NoteBibliographyScope): HostCitationContext[] {
+  const byId = new Map<string, HostCitationContext>()
+  if (scope.chapterRange) {
+    addIntextContexts(scope.chapterRange, byId)
+  }
+  addNotePairContexts(scope.notePairs, byId)
+  return [...byId.values()]
+}
+
+function addIntextContexts(range: Wps.Range, byId: Map<string, HostCitationContext>): void {
+  for (const pair of collectIntextCitationFieldsInRange(range)) {
+    const data = readFieldData<IntextCitation>(pair.field)
+    if (!isIntextCitation(data)) {
+      continue
+    }
+    addContextById(byId, buildCitationContext(pair.field, data.source, pair.id))
+  }
+}
+
+function addNotePairContexts(
+  pairs: NoteCitationFieldPair[],
+  byId: Map<string, HostCitationContext>,
+): void {
+  for (const pair of pairs) {
+    const data = readFieldData<NoteCitation>(pair.field)
+    if (!isNoteCitation(data)) {
+      continue
+    }
+    addContextById(byId, buildCitationContext(pair.field, data.source, pair.id, pair.kind))
+  }
+}
+
+function collectNotePairContexts(pairs: NoteCitationFieldPair[]): HostCitationContext[] {
+  const byId = new Map<string, HostCitationContext>()
+  addNotePairContexts(pairs, byId)
+  return [...byId.values()]
+}
+
+function addContextById(byId: Map<string, HostCitationContext>, context: HostCitationContext): void {
+  if (!context.id) {
+    return
+  }
+  // 对应 VBA Dictionary 的 Remove + Add：覆盖时排到最后。
+  if (byId.has(context.id)) {
+    byId.delete(context.id)
+  }
+  byId.set(context.id, context)
+}
+
+// --- 书目域收集与删除 -------------------------------------------------------
 
 export function collectBibliographyFieldsInRange(range: Wps.Range): Wps.Field[] {
   return collectBibliographyFieldsCore(range, true)
@@ -332,26 +537,55 @@ function collectBibliographyFieldsCore(range: Wps.Range, dropIllegal: boolean): 
 }
 
 /**
+ * 取域所在 story 的“普通”范围（主正文用 `ActiveDocument.Range()`，注释 story 用
+ * 其 story range）。
+ *
+ * WPS 实测：从 `Field.Code` 派生的范围不具备正常整块语义——`Range.Text` 只给域代码，
+ * 截断到 `Result.End` 后被当作“只删结果文本”，`Delete()` 会留下域结构的开始/结束
+ * 标记。因此删整行必须从 story 的普通范围派生。
+ */
+function createStoryBaseRange(field: Wps.Field): Wps.Range | null {
+  try {
+    const storyType = field.Result.StoryType
+    if (storyType === wps.Enum.wdMainTextStory) {
+      return wps.ActiveDocument.Range().Duplicate
+    }
+    const noteType = noteTypeFromStoryType(storyType)
+    if (!noteType) return null
+    const story = getNoteStoryRange(noteType)
+    return story ? story.Duplicate : null
+  }
+  catch {
+    return null
+  }
+}
+
+/**
  * 删除一整行：域（域代码 + 域结果）加上紧随其后的段落分隔符。
  *
  * 只删这一行本身，而不是整个段落：段落里若混入了别的内容，把它们留在原地即可
  * ——书目行按设计自成一段，即使真的被误删，后续刷新也会重建。尾随分隔符不存在
  * 或不是段落标记时只删域本身。倒序删除避免前面的删除使后面的域位置引用失效。
+ *
+ * 先 `Field.Delete()` 删整个域（含开始/结束标记），再检查原域起点处是否是段落
+ * 分隔符并一并删除：不能只按 `Result.End` 截断范围，WPS 会留下域结构残骸。
  */
 function deleteBibliographyLines(fields: Wps.Field[]): void {
   for (let i = fields.length - 1; i >= 0; i -= 1) {
     const field = fields[i]
     try {
       if (field.Locked) field.Locked = false
-      const start = Math.min(field.Code.Start, field.Result.Start)
-      const resultEnd = field.Result.End
-
-      const line = wps.ActiveDocument.Range().Duplicate
-      line.SetRange(start, resultEnd + 1)
-      if (!String(line.Text ?? "").endsWith("\r")) {
-        line.SetRange(start, resultEnd)
+      // 位置与 story 基座必须在删域之前读取（删域后 Field 失效）。
+      const base = createStoryBaseRange(field)
+      const start = Math.min(field.Code.Start, field.Result.Start) - 1
+      field.Delete()
+      // 删域后原起点处的字符就是“紧随其后的字符”：是段落分隔符时一起删掉。
+      if (base && start >= base.Start && start < base.End) {
+        const tail = duplicateRangeLike(base, start, start + 1)
+        if (String(tail.Text ?? "") === "\r") {
+          tail.Delete()
+        }
       }
-      line.Delete()
     }
     catch (error) {
       logWarn("Bibliography", "Failed to delete an illegal bibliography line.", error)
@@ -363,6 +597,24 @@ function deleteBibliographyLines(fields: Wps.Field[]): void {
 export function getBibliographyFieldId(field: Wps.Field): string {
   const parsed = getBanyanFieldCode(field)
   return parsed && parsed.kind === "bibliography" ? parsed.id : ""
+}
+
+/** 书目块在所属 story 里的边界（跨 story 时坐标不可混用）。 */
+function getFieldStoryBounds(field: Wps.Field): { start: number, end: number } | null {
+  try {
+    const storyType = field.Result.StoryType
+    if (storyType === wps.Enum.wdMainTextStory) {
+      const content = wps.ActiveDocument.Content
+      return { start: content.Start, end: content.End }
+    }
+    const noteType = noteTypeFromStoryType(storyType)
+    if (!noteType) return null
+    const story = getNoteStoryRange(noteType)
+    return story ? { start: story.Start, end: story.End } : null
+  }
+  catch {
+    return null
+  }
 }
 
 type BibliographyMatch = { oldIndex: number; nextIndex: number }
@@ -380,7 +632,7 @@ type BibliographyBlockRange = { start: number; end: number }
 export function updateBibliographyInPlace(
   range: Wps.Range,
   lines: BibliographyLine[],
-  pref: { bibliographyTitleStyle: string; bibliographyEntryStyle: string },
+  pref: { bibliographyTitleStyle: string, bibliographyEntryStyle: string },
 ): boolean | null {
   const fields = collectBibliographyFieldsInRange(range)
   if (fields.length === 0 || lines.length === 0) return null
@@ -397,10 +649,18 @@ export function updateBibliographyInPlace(
   const matches = findBibliographyMatches(currentIds, nextPositions)
 
   if (structureChanged) {
-    if (matches.length === 0) {
-      return replaceBibliographyBlock(fields, lines, pref)
+    // 非连续块（多块或行间夹了其它内容）不能按“首域到末域”的块级范围删改，
+    // 交给调用方整块重建（逐域删除 + 重新插入）。
+    if (!isContiguousBibliographyBlock(fields)) {
+      return null
     }
-    if (!patchBibliographyGaps(fields, lines, pref, matches)) {
+    // 之后的删改都会让 `ActiveDocument.Range()` 落到主正文 story；范围一律从调用方
+    // 传入的范围派生（章节范围或尾注 story 范围）。
+    const base = range.Duplicate
+    if (matches.length === 0) {
+      return replaceBibliographyBlock(fields, lines, pref, base)
+    }
+    if (!patchBibliographyGaps(fields, lines, pref, matches, base)) {
       return null
     }
   }
@@ -459,14 +719,14 @@ function findBibliographyMatches(
 
 function getBibliographyBlockRange(field: Wps.Field): BibliographyBlockRange | null {
   try {
-    const documentStart = wps.ActiveDocument.Content.Start
-    const documentEnd = wps.ActiveDocument.Content.End
+    const bounds = getFieldStoryBounds(field)
+    if (!bounds) return null
     const start = Math.max(
-      documentStart,
+      bounds.start,
       Math.min(field.Code.Start, field.Result.Start) - 1,
     )
     // 连同书目域之间的段落分隔符一起纳入范围。
-    const end = Math.min(documentEnd, field.Result.End + 1)
+    const end = Math.min(bounds.end, field.Result.End + 1)
     return end >= start ? { start, end } : null
   }
   catch {
@@ -474,11 +734,33 @@ function getBibliographyBlockRange(field: Wps.Field): BibliographyBlockRange | n
   }
 }
 
+/**
+ * 判断收集到的书目域是否构成一个连续的块。
+ *
+ * Banyan 的书目每行自成一段，因此连续块的“首域到末域”范围段落数等于行数。
+ * 行间夹了其它内容、或范围里同时存在多个块（分节尾注模式下同一章可含多个
+ * Word 小节）时返回 false：调用方必须走逐域删除，不能按首末域一次删掉整段。
+ */
+function isContiguousBibliographyBlock(fields: Wps.Field[]): boolean {
+  if (fields.length <= 1) return true
+  try {
+    const start = getWholeFieldRange(fields[0]).Start
+    const end = getWholeFieldRange(fields[fields.length - 1]).End
+    if (end <= start) return false
+    const block = duplicateRangeLike(fields[0].Code, start, end)
+    return block.Paragraphs.Count === fields.length
+  }
+  catch {
+    return false
+  }
+}
+
 function patchBibliographyGaps(
   fields: Wps.Field[],
   lines: BibliographyLine[],
-  pref: { bibliographyTitleStyle: string; bibliographyEntryStyle: string },
+  pref: { bibliographyTitleStyle: string, bibliographyEntryStyle: string },
   matches: BibliographyMatch[],
+  base: Wps.Range,
 ): boolean {
   for (let gap = matches.length; gap >= 0; gap -= 1) {
     const previousOld = gap === 0 ? -1 : matches[gap - 1].oldIndex
@@ -499,12 +781,10 @@ function patchBibliographyGaps(
     const end = followingOld >= fields.length ? lastRange.end : getBibliographyBlockRange(fields[followingOld])?.start
     if (start === undefined || end === undefined || end < start) return false
 
-    const gapRange = wps.ActiveDocument.Range().Duplicate
-    gapRange.SetRange(start, end)
+    const gapRange = duplicateRangeLike(base, start, end)
     if (end > start) gapRange.Delete()
 
-    const insertRange = wps.ActiveDocument.Range().Duplicate
-    insertRange.SetRange(start, start)
+    const insertRange = duplicateRangeLike(base, start, start)
     if (!insertBibliographyLines(
       insertRange,
       lines,
@@ -523,24 +803,23 @@ function patchBibliographyGaps(
 function replaceBibliographyBlock(
   fields: Wps.Field[],
   lines: BibliographyLine[],
-  pref: { bibliographyTitleStyle: string; bibliographyEntryStyle: string },
+  pref: { bibliographyTitleStyle: string, bibliographyEntryStyle: string },
+  base: Wps.Range,
 ): boolean {
   const firstRange = getBibliographyBlockRange(fields[0])
   const lastRange = getBibliographyBlockRange(fields[fields.length - 1])
   if (!firstRange || !lastRange) return false
 
-  const block = wps.ActiveDocument.Range().Duplicate
-  block.SetRange(firstRange.start, lastRange.end)
+  const block = duplicateRangeLike(base, firstRange.start, lastRange.end)
   block.Delete()
-  const insertRange = wps.ActiveDocument.Range().Duplicate
-  insertRange.SetRange(firstRange.start, firstRange.start)
+  const insertRange = duplicateRangeLike(base, firstRange.start, firstRange.start)
   return insertBibliographyLines(insertRange, lines, 0, lines.length - 1, pref, false, false)
 }
 
 function updateBibliographyField(
   field: Wps.Field,
   next: BibliographyLine,
-  pref: { bibliographyTitleStyle: string; bibliographyEntryStyle: string },
+  pref: { bibliographyTitleStyle: string, bibliographyEntryStyle: string },
 ): boolean {
   const nextJson = JSON.stringify(next)
   if (nextJson.length === 0) return false
@@ -582,7 +861,7 @@ function updateBibliographyField(
  */
 export function applyBibliographyStyles(
   range: Wps.Range,
-  pref: { bibliographyTitleStyle: string; bibliographyEntryStyle: string },
+  pref: { bibliographyTitleStyle: string, bibliographyEntryStyle: string },
 ): number {
   const fields = collectBibliographyFieldsInRange(range)
   let applied = 0
@@ -601,17 +880,25 @@ export function applyBibliographyStyles(
 }
 
 /**
- * 设置对话框保存路径：把刚保存的章节样式名套用到当前章节的书目域。
+ * 设置对话框保存路径：把刚保存的样式名套用到当前章节的书目域。
  *
  * 只套用样式名，不改写 `Field.Data`、也不重渲染内容——样式名是章节级设置，
  * 与后端响应无关。
  *
+ * 全局尾注模式下唯一的书目块在尾注 story 里，主正文用选区版章节范围（注释
+ * story 内会映射回引用标记）。
+ *
  * 返回实际发生样式写入的域数量。
  */
 export async function applyChapterBibliographyStyles(
-  pref: { bibliographyTitleStyle: string; bibliographyEntryStyle: string },
+  pref: { bibliographyTitleStyle: string, bibliographyEntryStyle: string },
 ): Promise<number> {
-  const range = getUpdateRange()
+  const range = isEndnoteGlobalMode()
+    ? getNoteStoryRange(NOTE_TYPE_ENDNOTE)
+    : getUpdateRangeForSelection()
+  if (!range) {
+    return 0
+  }
   return withProgress(t("bibliography.styleProgressReason"), () =>
     withBatchUpdate("Banyan Styles", () => applyBibliographyStyles(range, pref)),
   )
@@ -622,7 +909,7 @@ function insertBibliographyLines(
   lines: BibliographyLine[],
   firstIndex: number,
   lastIndex: number,
-  pref: { bibliographyTitleStyle: string; bibliographyEntryStyle: string },
+  pref: { bibliographyTitleStyle: string, bibliographyEntryStyle: string },
   separatorBeforeFirst: boolean,
   separatorAfterLast: boolean,
 ): boolean {
@@ -678,17 +965,17 @@ export function deleteExistingBibliography(range: Wps.Range): boolean {
   if (bibliographyFields.length === 0) return false
 
   // Banyan 生成的书目是一段连续的 ADDIN 域，安全时一次宿主调用删掉整段；
-  // 混有其它内容或边界不确定时退回较慢的逐域清理。
+  // 混有其它内容、跨多个块或边界不确定时退回较慢的逐域清理。
   const first = bibliographyFields[0]
   const last = bibliographyFields[bibliographyFields.length - 1]
   try {
     // 按“整个域”的边界删除（同 VBA 的 ReplaceBibliography）：只删到 `Result.End` 会
-    // 残留域标记。
+    // 残留域标记。范围从域自己的 Code 派生，注释 story 内同样成立。
     const start = getWholeFieldRange(first).Start
     const end = getWholeFieldRange(last).End
-    const block = wps.ActiveDocument.Range().Duplicate
-    block.SetRange(start, end)
-    let onlyBibliographyFields = block.Fields.Count === bibliographyFields.length
+    const block = duplicateRangeLike(first.Code, start, end)
+    let onlyBibliographyFields = isContiguousBibliographyBlock(bibliographyFields)
+      && block.Fields.Count === bibliographyFields.length
     for (let i = 1; onlyBibliographyFields && i <= block.Fields.Count; i += 1) {
       onlyBibliographyFields = fieldHasCodeKind(block.Fields.Item(i), "bibliography")
     }
@@ -711,7 +998,66 @@ export function deleteExistingBibliography(range: Wps.Range): boolean {
   return true
 }
 
-export function insertBibliography(range: Wps.Range, lines: BibliographyLine[], pref: { bibliographyTitleStyle: string; bibliographyEntryStyle: string }) {
+/**
+ * 删除注释 story 里的书目域（脚注/尾注转换残留、模型切换清理）。
+ * 不传 noteType 时两种都清。
+ *
+ * 先用 story 级范围做一次廉价探测：没有书目域时完全不遍历 notes。确认存在后
+ * 逐条注释删除（不能跨注释取连续块，否则会把中间的 note 正文一起删掉）。
+ */
+export function deleteBibliographyFieldsInNoteStories(noteType?: NoteType): number {
+  let removed = 0
+  if (!noteType || noteType === NOTE_TYPE_FOOTNOTE) {
+    removed += deleteBibliographyFieldsInNoteStory(NOTE_TYPE_FOOTNOTE)
+  }
+  if (!noteType || noteType === NOTE_TYPE_ENDNOTE) {
+    removed += deleteBibliographyFieldsInNoteStory(NOTE_TYPE_ENDNOTE)
+  }
+  return removed
+}
+
+function deleteBibliographyFieldsInNoteStory(noteType: NoteType): number {
+  // 尾注区全局书目是唯一合法的 note story 书目；脚注 story 里永远非法。
+  const notes = noteType === NOTE_TYPE_ENDNOTE
+    ? wps.ActiveDocument.Endnotes
+    : wps.ActiveDocument.Footnotes
+  let noteCount = 0
+  try {
+    noteCount = notes.Count
+  }
+  catch {
+    return 0
+  }
+  if (noteCount === 0) {
+    return 0
+  }
+
+  // story 范围可用时先做一次廉价探测：没有书目域就完全不遍历 notes。宿主未暴露
+  // 该 story（旧实现可能只支持尾注 story）时退回逐条注释探测，保证残留仍能被清理。
+  const story = getNoteStoryRange(noteType)
+  if (story && collectBibliographyFieldsInNoteStory(noteType).length === 0) {
+    return 0
+  }
+
+  let removed = 0
+  try {
+    // 集合与计数只取一次；倒序遍历（同 VBA 的 note 清理顺序）。
+    for (let i = noteCount; i >= 1; i -= 1) {
+      const note = noteType === NOTE_TYPE_ENDNOTE
+        ? (notes as Wps.Endnotes).Item(i)
+        : (notes as Wps.Footnotes).Item(i)
+      if (deleteExistingBibliography(note.Range)) {
+        removed += 1
+      }
+    }
+  }
+  catch (error) {
+    logWarn("Bibliography", "Failed to delete bibliography fields in a note story.", error)
+  }
+  return removed
+}
+
+export function insertBibliography(range: Wps.Range, lines: BibliographyLine[], pref: { bibliographyTitleStyle: string, bibliographyEntryStyle: string }) {
   const caret = range.Duplicate
   caret.Collapse(wps.Enum.wdCollapseEnd)
   for (let i = 0; i < lines.length; i++) {
@@ -756,7 +1102,7 @@ export function insertBibliography(range: Wps.Range, lines: BibliographyLine[], 
 
 function createPendingBibliographyField(
   range: Wps.Range,
-  pref: { bibliographyTitleStyle: string }
+  pref: { bibliographyTitleStyle: string },
 ): Wps.Field {
   const cursor = range.Duplicate
   cursor.Collapse(wps.Enum.wdCollapseEnd)

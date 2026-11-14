@@ -25,11 +25,29 @@ export type StyleDialogResult = Pick<
   options?: StyleOptionValues
 }
 
+/** 注释类型：note 引注使用脚注还是尾注。 */
+export type NoteType = "footnote" | "endnote"
+
+/** 全局注释类型偏好；auto 表示由调用方按文档中的实际注释判断。 */
+export type NoteTypePreference = "auto" | NoteType
+
+/** 判断一个值是否是合法的注释类型偏好（供 citation 等模块校验外部数据）。 */
+export function isNoteTypePreference(value: unknown): value is NoteTypePreference {
+  return value === "auto" || value === "footnote" || value === "endnote"
+}
+
+/** 旧文档没有 noteType，或存了非法值时按 auto 处理。 */
+export function normalizeNoteTypePreference(value: unknown): NoteTypePreference {
+  return isNoteTypePreference(value) ? value : "auto"
+}
+
 export type GlobalPreference = {
   // 全局：刷新时从 Zotero 客户端同步条目元数据，或仅在插入/编辑引注时同步
   syncItems: boolean
   // 全局：刷新时处理全部章节的域，或只处理当前章节（前后两个章节分隔符之间）
   refreshAll: boolean
+  // 全局：note-citation 样式下新建注释使用的类型；auto 表示按文档实际注释判断
+  noteType: NoteTypePreference
 }
 
 export type ChapterPreference = {
@@ -97,7 +115,8 @@ export async function onPreferenceEvent(): Promise<void> {
   if (!pref) {
     return
   }
-  openDialog(preferenceUrl, t("preference.dialogTitle"), 520, 340, true)
+  // 高度接近 Word 版 frmSettings（约 441px），容纳 1.3.0 新增的“注释类型”行。
+  openDialog(preferenceUrl, t("preference.dialogTitle"), 520, 440, true)
 }
 
 export async function getPreference(): Promise<Preference | null> {
@@ -124,6 +143,8 @@ export function getLocalPreference(): Preference | null {
   return {
     syncItems: partPref.syncItems,
     refreshAll: partPref.refreshAll,
+    // noteType 是全局开关：章节数据不携带它，始终取文档属性中的值。
+    noteType: partPref.noteType,
     style: {
       ...prevChapterBreak.data.style,
       options: normalizeStyleOptions(prevChapterBreak.data.style.options),
@@ -144,6 +165,8 @@ function getPrefFromDocumentProperty(): Preference | null {
     if (!parsed || !parsed.style) return null
     // Older documents have no options; normalize both missing and malformed values.
     parsed.style.options = normalizeStyleOptions(parsed.style.options)
+    // noteType 是全局字段：旧文档没有它，或复制的文档带了非法值时回落到 auto。
+    parsed.noteType = normalizeNoteTypePreference(parsed.noteType)
     return parsed
   }
   catch { return null }
@@ -155,7 +178,11 @@ function saveDocumentProperty(pref: Preference) {
   }
   const props = doc.CustomDocumentProperties
   if (!props) return
-  const value = JSON.stringify(pref)
+  const value = JSON.stringify({
+    ...pref,
+    // noteType 是全局字段：任何写入路径都保证它有合法值（缺失或非法时落盘为 auto）。
+    noteType: normalizeNoteTypePreference(pref.noteType),
+  })
   try { props.Item(PREFERENCE_PROPERTY).Value = value; return }
   catch { /* property does not exist */ }
   try { props.Add(PREFERENCE_PROPERTY, false, MSO_PROPERTY_TYPE_STRING, value) }
@@ -170,6 +197,8 @@ export async function savePreference(pref: Preference) {
       ...(documentPref ?? pref),
       syncItems: pref.syncItems,
       refreshAll: pref.refreshAll,
+      // 全局字段随文档属性保存；下面的章节域数据刻意不写 noteType。
+      noteType: normalizeNoteTypePreference(pref.noteType),
     })
     previousChapterBreak.field.Data = JSON.stringify({
       ...previousChapterBreak.data,
@@ -185,6 +214,7 @@ export async function savePreference(pref: Preference) {
       ...(documentPref ?? pref),
       syncItems: pref.syncItems,
       refreshAll: pref.refreshAll,
+      noteType: normalizeNoteTypePreference(pref.noteType),
       style: pref.style,
       extraSource: pref.extraSource ?? documentPref?.extraSource,
       bibliographyTitleStyle: pref.bibliographyTitleStyle,
@@ -213,6 +243,8 @@ async function createPreference(): Promise<Preference | null> {
   const pref: Preference = {
     syncItems: true,
     refreshAll: true,
+    // 新建偏好时注释类型默认为自动：由调用方按文档实际注释判断。
+    noteType: "auto",
     style: {
       id: style.id,
       title: style.title,

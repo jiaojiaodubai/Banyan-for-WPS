@@ -1,9 +1,18 @@
 import { runBibliographyTests } from "./bibliography.test"
 import { runCitationTests } from "./citation.test"
+import { runEndnoteScenarioTests } from "./endnote-scenarios.test"
+import { probeBackend } from "./backend"
+import { runEndnoteTests } from "./endnote.test"
 import { runFieldTests } from "./field.test"
 import { TestContext, type PerformanceMetric } from "./framework"
 import { runHttpTests } from "./http.test"
 import { runRefreshTests } from "./refresh.test"
+
+/*
+ * 依赖提示：http.backend hello endpoint 需要 Banyan 后端在线（Zotero 23119 / 调试 23124）。
+ * 套件启动前会先探测；缺失时跳过该用例，不会调用 request() 弹 alert 阻塞页面。
+ * 后端启动方式见 docs/DEVELOPMENT.md；不要在本文件写死私有路径或 Token。
+ */
 
 const LOG_FILE_NAME = "Banyan-for-WPS-performance.log"
 
@@ -163,7 +172,9 @@ async function runPerformanceTestsOnce(): Promise<void> {
     testDocument.Activate()
     testDocument.Content.Text = FIXTURE_TEXT
 
-    const suites = [runHttpTests, runFieldTests, runCitationTests, runRefreshTests, runBibliographyTests]
+    const backend = await probeBackend()
+    console.info(`[INFO] backend ${backend.available ? `available at ${backend.baseUrl}` : "unavailable; live backend tests will be skipped"}`)
+    const suites = [runHttpTests, runFieldTests, runCitationTests, runRefreshTests, runBibliographyTests, runEndnoteTests, runEndnoteScenarioTests]
     for (const runSuite of suites) {
       // 让出事件循环：一轮同步宿主调用占满主线程时，长轮询与主线程 tick 都发不出去
       // （桥的信标在 Web Worker 里，不受影响）。留一拍让它们有机会上报。

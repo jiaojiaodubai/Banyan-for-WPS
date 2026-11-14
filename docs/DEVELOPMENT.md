@@ -616,6 +616,91 @@ ESM 入口会显著拖慢窗口打开。
    败即放弃后续；本端口按 `CLAUDE.md`“单个域失败不能影响其他域”改为逐项 `try/catch` + 计数日
    志。差异保留，不反向同步。
 
+## 尾注 API 实测（WPS）
+
+移植尾注前，用 `wps-js-addin-debug-bridge`（`wps-bridge run`）在真实 WPS 12.1.0.28505（Windows，
+2026-11-12）中运行探针脚本：探针在临时文档里逐项操作，跑完不保存。结果如下；需求背景与探针清单见
+`internal/HANDOVER-ENDNOTES.md` 第 4 节。
+
+### 对象模型与 story
+
+- `ActiveDocument.Endnotes` 可用：`Count` / `Item(i)` / `Add(Range, Reference?, Text?)` / `Location` /
+  `Convert()` / `SwapWithFootnotes()`。
+- `ActiveDocument.Content.EndnoteOptions.Location` 可读写，取值 `wdEndOfSection = 0`、
+  `wdEndOfDocument = 1`（`wps.Enum` 中同名常量）。
+- `Wps.Endnote` 有 `Range`、`Reference`、`Index`、`Delete()`。
+- 仓库依赖的 `wps-jsapi-declare`（v2.2.0）已包含 `Endnotes`、`Endnote`、`EndnoteOptions`、
+  `wdEndnotesStory`（= 3）、`WdEndnoteLocation` 以及 `wdStyleEndnoteReference` / `wdStyleEndnoteText`，
+  移植不需要补本地声明。
+- `note.Reference.StoryType = wdMainTextStory (1)`，`note.Range.StoryType = wdEndnotesStory (3)`。
+- `ActiveDocument.StoryRanges.Item(wps.Enum.wdEndnotesStory)` 在文档有尾注时返回该 story 的 Range（可读
+  `Start` / `End` / `Text`）；**没有尾注时返回 `null`，不抛错**，取用前必须判空。
+- `Endnotes.Add` 之后插入点无条件留在新建尾注的 story（与脚注相同），创建/重建后必须
+  `restoreMainTextAfterNote()` 回移。
+- 光标在尾注正文时 `Selection.StoryType = 3`、`Selection.Endnotes.Count = 1`，可用于判断光标是否在尾注
+  里；要定位具体是哪一条尾注，仍需拿 `Selection.Range` 与各 `note.Range` 比对。`Selection.Footnotes`
+  行为相同。
+
+### 范围计数
+
+- `Range(posA, posB).Endnotes.Count` 是 range-scoped 的：只统计引用标记落在该范围内的尾注；collapsed
+  range（如 `Range(insertion, insertion)`）上同样可用。
+- tail 规则因此可以直接实现，不需要遍历 `Endnotes` 集合：
+  `Range(insertionPoint.Start, Content.End).Endnotes.Count` 判断插入点之后是否还有尾注，
+  `Range(Content.Start, insertionPoint.Start).Endnotes.Count` 判断插入点之前是否有尾注。
+
+### 创建、删除与自定义 Reference
+
+- `Endnotes.Add(range, "1")` 的自定义 Reference 生效；`Reference` 范围包含引用标记和自定义文本两部分
+  （自定义 `"1"` 时 `Reference` 长度为 2、`Reference.Text` 为 `"1"`）。
+- 不传自定义 Reference 时编号由宿主自动维护，`Reference.Text` 为控制字符 `\u0002`。
+- **不能原地改 Reference 文本**：`note.Reference.Text = …`，或把 `Reference.Start + 1` 到
+  `Reference.End` 的范围赋文本，都会破坏引用标记——Reference 只剩标记字符，新文本落在正文。自定义
+  Reference 变化必须删除旧 note 后重建（Word 的原地改法在 WPS 不可用）。
+- `note.Delete()` 在选区位于该尾注内部时可正常调用、不报错；删除后选区仍在尾注 story。
+
+### 尾注正文中的域
+
+- 尾注 story 的正文可以创建和读取 ADDIN 域：`note.Range.Fields.Add(...)`、`Field.Code` / `Field.Data`
+  读写正常，`Field.Result.StoryType = 3`，`Field.Data` 往返一致。
+- `StoryRanges.Item(wdEndnotesStory).Fields` 可以收集尾注区的所有域（含书目域），供刷新路径使用；域后
+  定位仍用整域范围 `[Code.Start - 1, Result.End + 1]`（见“域与渲染契约”）。
+
+### 重建 note：不用 FormattedText，改用 Copy/Paste
+
+- **`Range.FormattedText` setter 在 WPS 不可靠**：把旧 note 正文赋给新 note 会重复插入一遍，脚注、尾注
+  都复现；现有 footnote 重建路径也受影响（Word 侧用 `FormattedText` 搬运正文的方案在 WPS 不可用）。
+- 替代方案实测可用：`oldNote.Range.Copy()` + `newNote.Range.Paste()`。正文、ADDIN 域、`Field.Data`、
+  段落结构均原样复制，且不会重复；脚注、尾注都适用。
+- 重建顺序沿用“创建新 note → 从旧 note 搬运正文 → 删除旧 note”，只是搬运步骤必须换成 Copy/Paste。
+
+### 尾注区末尾与转换
+
+- 在尾注 story 末尾（`StoryRanges.Item(wdEndnotesStory).End - 1` 处 `InsertParagraphAfter`）插入的段落会
+  落进**最后一个尾注的 Range**——与 Word 相同，宿主把尾注区 Bibliography 算作最后一个 note 的一部分。
+  因此把书目块追加到尾注区末尾可行，但它会并入最后一个 note，不能当作独立块处理。
+- story range 的 `Start` / `End` 是 story 自己的坐标系，不能与 `ActiveDocument.Range()` 的主正文坐标
+  混用；直接按正文坐标构造的范围落在主正文 story，不能用来操作尾注 story。
+- 跨 story 操作一律从已有对象派生范围：`field.Code.Duplicate`（域）、`note.Range.Duplicate`（尾注正文）、
+  `StoryRanges.Item(wdEndnotesStory).Duplicate`（story range），再在派生范围上 `SetRange` 定位。
+- `Endnotes.Convert()` 把尾注转换为脚注，`Footnotes.Convert()` 把脚注转换为尾注；实测转换后
+  `Endnotes.Count` / `Footnotes.Count` 与 story 内容同步变化，等价于 GUI 的“转换至尾注/脚注”。
+
+### 移植硬约束（摘要）
+
+1. **正文搬运用 `Copy()` + `Paste()`**，不要用 `FormattedText` 赋值。
+2. **跨 story 坐标从对象派生**（`field.Code.Duplicate` / `note.Range.Duplicate` / story range），不要拿主正文
+   坐标跨 story 操作。
+3. **自定义 Reference 变化必须重建 note**，不能原地改文本。
+4. **`StoryRanges.Item(wdEndnotesStory)` 可能为 `null`**（文档无尾注时），取用前判空。
+5. **尾注区末尾的书目块并入最后一个尾注**，定位、校验、删除都按“最后一个 note 的一部分”处理。
+
+### 尚未验证的部分
+
+- section-end 的 PDF/text 顺序、转换后 Bibliography 的落点、重开文档后结构是否保持、旧 WPS 的降级行为，
+  都是 GUI/兼容性实测项，见 `internal/HANDOVER-ENDNOTES.md` 第 6 节。
+- Reference 上的 rich text/link 格式、`Endnotes.SwapWithFootnotes` 的语义本轮未单独验证。
+
 ## 调试技巧
 
 ### 1. 控制台日志
@@ -899,3 +984,106 @@ npm run test:wps
 因此调试时不要在一轮测试跑着的时候刷新页面或重启 WPS：那会打断 `finally`，
 残留要等下一轮开跑时才被清掉。
 刷新性能测试还会将富文本渲染拆分为结果文本写入、字段样式、局部 mark 样式和链接处理，并在独立夹具中对照 `Application.Options` 的分页、拼写检查和语法检查开关；测试结束后会恢复这些选项及屏幕刷新状态。
+
+## 尾注实现与验收（WPS）
+
+> 状态：已实现并通过自动化测试与跨宿主产物一致性验收；GUI/PDF 端到端仍需人工验证。
+> 基准实现：`Banyan-for-Word`（VBA 尾注 + style options）；需求与行为矩阵见
+> `internal/HANDOVER-ENDNOTES.md`。
+
+### 1. 代码结构
+
+尾注支持没有把“注释种类”写进 `Field.Data`：同一份 `NoteCitation` 数据可以放进脚注或尾注，
+种类只由宿主备注集合（story）决定，因此用户在 WPS 里执行“脚注↔尾注转换”后数据仍然有效
+（与 VBA 的 `note.Range.StoryType` 判定一致）。
+
+| 层 | 变化 |
+|---|---|
+| `src/utils/field.ts` | `NoteType` / `NoteHandle` / `NoteCitationFieldPair`；`createNoteCitationAtRange(..., noteType)`、`rebuildNoteCitationAtRange(..., noteType)`（引用变化时用 Copy/Paste 搬运正文，`Range.FormattedText` 在 WPS 会重复插入）；`collectNoteCitationsInRange` / `collectAllNoteCitations` 同时返回脚注与尾注；`noteTypeInDocument` / `noteTypeForNewNote` / `endnoteLocation` / `isEndnoteGlobalMode` / `isEndnoteSectionMode` / `getNoteStoryRange` / `collectBibliographyFieldsInNoteStory`；`buildCitationContext`（endnote → `page: 0` + `noteType: "endnote"`，footnote → 引用页 + `noteType: "footnote"`，in-text 不带）；`duplicateRangeLike`（跨 story 范围必须从域/story 派生）；`getWholeFieldRange` 改为 story-safe |
+| `src/modules/chapter-break.ts` | 位置版 `getChapterBreakBoundsAtPosition` / `getUpdateRangeAtPosition`；`getUpdateRangeForSelection`（注释 story 内映射到引用标记）；`noteReferenceStartAtSelection`；`getNoteBibliographyScope`（tail-range 规则：插入点之后仍有尾注时必须用 ChapterBreak 定界，范围内含尾注引注的 Word section 必须恰好一个） |
+| `src/modules/bibliography.ts` | 按 story 分派插入：主正文（in-text/脚注/分节尾注）与尾注区全局块；尾注 document-end 模式拒绝主正文插入；主正文/尾注区书目互斥；所有收集/删除/插入/原地 diff 路径 story-safe；`deleteBibliographyFieldsInNoteStories()` 清理转换残留 |
+| `src/modules/refresh.ts` | 四种路径：in-text、footnote、section-end endnote（每个主正文书目块独立 scope 请求）、global endnote（整篇一次请求、尾注区单块）；`refreshAll` 在 global 模式单次刷新；样式切换时尾注相关变更整篇迁移/刷新 |
+| `src/modules/citation.ts` | 注释 story 内可编辑已有引注、不可新建；主正文引用标记与注释正文内均可定位；新建种类按 `noteTypeForNewNote(pref.noteType)` |
+| `src/modules/convert.ts` | Zotero 脚注/尾注域均转 `note-citation`，在 note 内原地替换域、保留注释正文；成功后把 `noteType` 写回已有偏好 |
+| `src/modules/finalize.ts` | 定稿解除链接覆盖尾注正文中的 Banyan 域 |
+| `src/modules/preference.ts` + `src/ui/preference.*` | 全局 `noteType: auto/footnote/endnote`（章节 override 不携带）；设置对话框新增“注释类型”下拉，非 note-citation 样式下禁用；改值提示用户用 WPS 转换命令 |
+
+### 2. 实现中确认的 WPS 行为细节
+
+除“尾注 API 实测（WPS）”一节外，实现阶段又确认了两条与 Word 不同、必须写进代码的地方：
+
+1. **`Field.Code` 派生的 Range 不是普通范围**：从 `Field.Code` `Duplicate`/`SetRange` 得到的范围读
+   `Range.Text` 只返回域代码（不含域结果与段落标记），对它做 `Delete()` 只删结果、保留域结构。
+   因此“整行删除”不能依赖该范围的 Text 启发式：用 `Field.Delete()` 删整个域，再用 story 的普通
+   范围（`ActiveDocument.Range()` 或 `getNoteStoryRange(...)`）删紧随的段落标记。
+   `getWholeFieldRange()` 目前只用于插入定位（`InsertAfter`/`Fields.Add`），不受影响；后续不要
+   用它做 Text 判定或 Delete。
+2. **`Range.FormattedText` 赋值会重复插入源内容**（脚注/尾注都复现），重建注释正文改用
+   `Copy()` + `Paste()`；脚注原有重建路径也一并修正。
+
+### 3. 验证
+
+自动化（`npm run test:wps`，真实 WPS 12.1.0.28505 + Banyan 后端 debug 端口）：
+
+- 全量：`tests=73 passed=73 failed=0`。新增 `test/endnote.test.ts` 12 个用例（创建、重建保留批注、
+  双集合收集、种类检测、尾注位置模式、story 与尾注区书目、context 字段、4 条书目范围规则、安全删除）\n  与 `test/endnote-scenarios.test.ts` 9 个场景矩阵用例（见 3.1；新增“文档末尾 + 主正文书目”用例）。
+- 性能基准（`npx wps-bridge run ./test/endnote-bench.ts --expect-report`）：5 章 × 10 尾注引注夹具。
+
+| 指标 | 结果 | 结论 |
+|---|---|---|
+| 收集章节内 note 引注：range-scoped 集合 + 引用位置过滤 vs 全量遍历（VBA 风格） | 277 ms vs 488 ms（另一轮 1.835 s vs 2.917 s） | range-scoped 快约 1.6–1.76 倍，保留当前实现 |
+| `Range(pos, Content.End).Endnotes.Count`（tail 规则预读） | 1.6–11.4 ms/次 | 直接使用宿主原生计数，无需手工遍历 |
+| `noteTypeInDocument()`（50 尾注 + 50 脚注） | 优化前 683 ms → 首个命中即短路后 37 ms | 已改为命中即返回（结果等价，量级参考） |
+| `getChapterBreakBoundsAtPosition`（5 个 ChapterBreak） | 41–87 ms/次 | 章节数少、可接受；`refreshAll` 只按章节调用 |
+
+跨宿主产物一致性（`test/consistency/`，同一 `scenario-data.json` 在 Word 16 与 WPS 中构造）：
+
+```powershell
+# Word 侧（本机 Word 16，约 15–35 s）
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\test\consistency\run-word.ps1
+# WPS 侧（需 dev server + 调试桥）
+npx wps-bridge run ./test/consistency/wps-scenario.ts --arg "<项目>/test/consistency/out/wps-fields.json"
+node test\consistency\compare.mjs --word test\consistency\out\word-fields.json --wps test\consistency\out\wps-fields.json
+```
+
+结果：`scenarios=7 passed=7`（A 正文引注、B 脚注 note citation、C 尾注 note citation、
+D reference 变化重建、E 主正文书目块、F 尾注区全局书目块、G Zotero 域原地转换）。
+比较口径是**域产物**（域代码 / `Field.Data` / 顺序 / story / storyType / 引用文本 / 书签 /
+note 正文），不比较文档逐字节内容；容忍项与用法见
+[test/consistency/README.md](../test/consistency/README.md)。
+
+### 3.1 GUI/端到端 .docx 结构验证
+
+用真实 WPS 构造文档并保存 `.docx`，再拆包检查 OOXML（比 PDF 可靠：PDF 分不清尾注引用、自定义标记
+文本和普通正文）。工具见 [test/e2e/README.md](../test/e2e/README.md)：
+
+```powershell
+npx wps-bridge run ./test/e2e/build-docs.ts --launch --timeout 600000
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\test\e2e\inspect-docx.ps1
+```
+
+结果（2026-11-13，WPS 12.1.0.28505）：**5 个文档 / 20 项结构断言全部 PASS**。
+
+| 场景 | 关键结构 |
+|---|---|
+| 分节尾注（两节 + 两个 ChapterBreak） | `settings.xml` 的 `w:endnotePr/w:pos=sectEnd`；2 个正文 `w:endnoteReference`；2 个 `BANYAN_CITATION` 在 `endnotes.xml`；4 个 `BANYAN_BIBLIOGRAPHY` 在 `document.xml`，首块位于**分节符之后**（即第一节尾注之后）；注释区无书目域 |
+| 文档末尾尾注 + 尾注区书目 | `w:pos` 缺省（OOXML 默认 `docEnd`）；2 个正文尾注引用；书目域在 `endnotes.xml` 并并入最后一个尾注；正文无书目域 |
+| 文档末尾尾注 + 主正文书目（注释前） | `w:pos` 缺省；2 个正文尾注引用；书目域在 `document.xml`，`endnotes.xml` 无书目域 |
+| 脚注→尾注（`Footnotes.Convert()` + `refreshAll()`） | 2 个正文尾注引用；2 个 `BANYAN_CITATION` 在 `endnotes.xml`；主正文书目保留；注释区无书目域 |
+| 尾注→脚注（`Endnotes.Convert()` + `refreshAll()`） | 1 个正文脚注引用；1 个 `BANYAN_CITATION` 在 `footnotes.xml`；`footnotes.xml` 无书目残留 |
+
+结构验证中确认的宿主细节（已写入 [test/e2e/README.md](../test/e2e/README.md)）：
+
+- `SaveAs2` / `mkdirSync` 在 Windows 上只接受反斜杠路径，`mkdirSync` 非递归；
+- WPS 把文档级尾注位置写在 `settings.xml` 的 `w:endnotePr`（默认 `docEnd` 时省略 `w:pos`），不写 `sectPr`；
+- Banyan 使用自定义引用标记，注释正文开头是字面编号 + `Endnote Reference` 字符样式，不是 `w:endnoteRef`；
+- 尾注区全局书目块并入最后一个 `w:endnote`（与 Word 一致）。
+
+场景矩阵（`test/endnote-scenarios.test.ts`，9 个用例，已并入全量套件；Word 侧 `test/testEndnoteScenario.bas` 使用同名同覆盖的 9 个用例，`test\Run-Tests.ps1` 68/68）：覆盖 section-end 与 document-end 的“书目在注释前 / 后”（含文档末尾主正文直接插入）、以及脚注 ↔ 分节末尾 ↔ 文档末尾的六个方向转换；刷新用 mock fetch，转换走 WPS 原生 API。全量 73/73 PASS。\n\n### 4. 尚未验证 / 已知限制
+
+- GUI/PDF 外观：尾注在每节末尾/文档末尾的实际排版、Bibliography 在 PDF 中的视觉位置仍需人工检查；
+  其 OOXML 结构（尾注引用、域、story、书目位置、段落样式）已由 3.1 的 20 项断言验证。
+- 用真实 Zotero 文档跑一次“转换 Zotero 域”GUI 流程（自动化用原语复刻转换产物，G 通过）。
+- 尾注区书目中的 `banyan://` 链接/Hyperlink mark 未单独覆盖（主正文 link 已覆盖）。
+- 旧 WPS 缺少 `Endnotes` API 时的完整降级路径：代码已做 try/catch 与脚注回退，未在旧版本实测。
+- `Endnotes.SwapWithFootnotes` 语义未验证（用户应使用“转换至尾注/转换至脚注”命令）。
