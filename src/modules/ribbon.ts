@@ -1,5 +1,6 @@
 import { getConfig, setConfig } from "../utils/config"
 import { useI10n } from "../utils/i10n"
+import { logError } from "../utils/log"
 import {
   onPreferenceEvent,
 } from "./preference"
@@ -10,7 +11,8 @@ import { onRefreshEvent } from "./refresh"
 import { onConvertEvent } from "./convert"
 import { onFinalizeEvent } from "./finalize"
 import { toggleTaskpaneVisibility as onTaskpaneEvent } from "./taskpane"
-import { withOperationLock } from "../utils/operation-lock"
+import { OperationTimeoutError, withOperationLock } from "../utils/operation-lock"
+import { describeRequestError, isRequestError } from "../utils/http"
 
 type RibbonControl = { Id: string }
 type ThemeMode = "light" | "dark"
@@ -73,6 +75,33 @@ function OnGetLabel(control: RibbonControl) {
   return t(`ribbon.${control.Id}`)
 }
 
+/**
+ * Ribbon entry point wrapper: queue the action behind the document lock and
+ * surface a single readable failure.
+ *
+ * Request failures from refresh/citation/bibliography are already aggregated and
+ * presented by those actions; what reaches here is a lock timeout (the queue
+ * waited longer than OPERATION_TIMEOUT_MS) and actions that do not present
+ * their own errors (convert/finalize/settings). Unknown JS errors are logged.
+ */
+function runLockedAction(
+  operationName: string,
+  action: () => Promise<unknown>,
+  docId?: string,
+): void {
+  void withOperationLock(action, docId, operationName).catch((error: unknown) => {
+    if (error instanceof OperationTimeoutError) {
+      alert(error.message)
+      return
+    }
+    if (isRequestError(error)) {
+      alert(describeRequestError(error))
+      return
+    }
+    logError("Ribbon", `Action "${operationName}" failed.`, error)
+  })
+}
+
 function OnAction(arg1: unknown, arg2?: unknown) {
   const isControl = (v: unknown): v is RibbonControl => typeof v === "object" && v !== null && "Id" in v
   // toggleButton 的 onAction 标准 Office 行为是 (control, pressed)，
@@ -85,35 +114,35 @@ function OnAction(arg1: unknown, arg2?: unknown) {
       break
     }
     case "btnCitation":
-      void withOperationLock(() => onCitationEvent(), undefined, "citation")
+      runLockedAction("citation", () => onCitationEvent())
       break
     case "btnChapterBreak":
-      void withOperationLock(() => onInsertChapterBreakEvent(), undefined, "chapter-break")
+      runLockedAction("chapter-break", () => onInsertChapterBreakEvent())
       break
     case "btnBibliography":
-      void withOperationLock(() => onBibliographyEvent(), undefined, "bibliography")
+      runLockedAction("bibliography", () => onBibliographyEvent())
       break
     case "btnRefresh":
-      void withOperationLock(() => onRefreshEvent(), undefined, "refresh")
+      runLockedAction("refresh", () => onRefreshEvent())
       break
     case "btnConvert":
-      void withOperationLock(() => onConvertEvent(), undefined, "convert")
+      runLockedAction("convert", () => onConvertEvent())
       break
     case "btnUnlink":
-      void withOperationLock(() => onFinalizeEvent(), undefined, "finalize")
+      runLockedAction("finalize", () => onFinalizeEvent())
       break
     case "btnSettings":
-      void withOperationLock(() => onPreferenceEvent(), undefined, "open-preference-dialog")
+      runLockedAction("open-preference-dialog", () => onPreferenceEvent())
       break
     case "btnDebugFieldData": {
       // 开发期人工临时调试入口：指向 test/debug.ts（快速检查，随时改写）。
       // 耗时的性能测试不挂在这里，而是由调试桥执行 `npm run test:wps`。
-      void withOperationLock(async () => {
+      runLockedAction("debug-entry", async () => {
         if (!import.meta.env.DEV) return
         const debugModulePath = "/test/debug.ts"
         const { runDebugEntry } = await import(/* @vite-ignore */ debugModulePath) as typeof import("../../test/debug")
         runDebugEntry()
-      }, "__banyan_debug_entry__", "debug-entry")
+      }, "__banyan_debug_entry__")
       break
     }
     case "btnDarkTheme": {

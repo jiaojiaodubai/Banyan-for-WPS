@@ -1,4 +1,4 @@
-import { getDocumentId, request } from "../utils/http"
+import { getDocumentId, describeRequestError, isRequestError, request } from "../utils/http"
 import { getConfig } from "../utils/config"
 import { useI10n } from "../utils/i10n"
 import { logError } from "../utils/log"
@@ -12,7 +12,7 @@ import {
   type Preference,
   type StyleDialogResult,
 } from "../modules/preference"
-import { refreshForStyleChange } from "../modules/refresh"
+import { describeRefreshReport, refreshForStyleChange } from "../modules/refresh"
 import { applyChapterBibliographyStyles } from "../modules/bibliography"
 import "./components/banyan-checkbox"
 import type { BanyanCheckboxElement } from "./components/banyan-checkbox"
@@ -46,6 +46,7 @@ const LABELS_ZH = {
   saveError: "保存设置失败：{message}",
   loadError: "读取设置失败：{message}",
   styleError: "获取样式失败：{message}",
+  refreshFailed: "样式已保存，但刷新文档失败：{message}",
   noteTypeChanged:
     "注释类型已切换。Banyan 不会自动转换已有注释；请在 WPS 中使用“转换至尾注/转换至脚注”完成转换，然后刷新文档。",
 }
@@ -75,6 +76,7 @@ const LABELS_EN = {
   saveError: "Failed to save preference: {message}",
   loadError: "Failed to load preference: {message}",
   styleError: "Failed to fetch style: {message}",
+  refreshFailed: "The style was saved, but refreshing the document failed: {message}",
   noteTypeChanged:
     "The note type changed. Banyan does not convert existing notes automatically; use WPS's Convert to Endnote/Footnote command, then refresh the document.",
 }
@@ -176,6 +178,11 @@ function getErrorMessage(error: unknown): string {
     return error.message
   }
   return String(error)
+}
+
+/** Request failures map to a readable code-based message (e.g. http_409 = busy). */
+function describeError(error: unknown): string {
+  return isRequestError(error) ? describeRequestError(error) : getErrorMessage(error)
 }
 
 function cloneStyle(style: Preference["style"] | undefined): Preference["style"] | undefined {
@@ -328,7 +335,7 @@ async function loadPreference() {
   catch (error) {
     renderState()
     logError("PreferenceUI", "Failed to load preference.", error)
-    alert(t("preferenceUi.loadError", { message: getErrorMessage(error) }))
+    alert(t("preferenceUi.loadError", { message: describeError(error) }))
   }
 }
 
@@ -357,7 +364,7 @@ async function fetchStyle() {
     }
   }
   catch (error) {
-    alert(t("preferenceUi.styleError", { message: getErrorMessage(error) }))
+    alert(t("preferenceUi.styleError", { message: describeError(error) }))
   }
   finally {
     nodes.fetchStyleBtn.disabled = false
@@ -378,7 +385,14 @@ async function saveAndClose() {
         || initialBibliographyStyles.entry !== state.bibliographyEntryStyle)
     savePreference(state)
     // noteType 是全局偏好，只影响后续新建的注释，不触发文档重排；样式变化才刷新。
-    await refreshForStyleChange(previousStyle, state.style)
+    const refreshResult = await refreshForStyleChange(previousStyle, state.style)
+    if (refreshResult.report.failedRequests > 0) {
+      // 失败留在设置页里可见：不关闭对话框，用户再次点“确定”即可重试刷新。
+      alert(t("preferenceUi.refreshFailed", {
+        message: describeRefreshReport(refreshResult.report),
+      }))
+      return
+    }
     if (bibliographyStylesChanged) {
       // 只是改名：把新样式名套到当前章节的书目域即可，不需要重渲染内容。
       await applyChapterBibliographyStyles(state)
@@ -391,7 +405,7 @@ async function saveAndClose() {
     window.close()
   }
   catch (error) {
-    alert(t("preferenceUi.saveError", { message: getErrorMessage(error) }))
+    alert(t("preferenceUi.saveError", { message: describeError(error) }))
   }
 }
 

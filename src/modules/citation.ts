@@ -1,5 +1,7 @@
-import { request, getDocumentId } from "../utils/http"
+import { describeRequestError, getDocumentId, isRequestError, request } from "../utils/http"
+import { withPreservedDecisions } from "../utils/decisions"
 import { useI10n } from "../utils/i10n"
+import { logError } from "../utils/log"
 import { withProgress } from "../utils/progress"
 import {
   asStyleBinding,
@@ -30,7 +32,7 @@ import {
   type NoteType,
 } from "../utils/field"
 import { IntextCitation, NoteCitation } from "../typings/style"
-import { refresh, refreshAll } from "./refresh"
+import { refresh, refreshAll, runRefreshAction } from "./refresh"
 import { notifyTaskpaneCitationsRefreshed } from "./taskpane"
 
 const CITATION_MESSAGE_ZH = {
@@ -86,74 +88,87 @@ export function insertNoteCitation(range: Wps.Range, data: NoteCitation, noteTyp
 }
 
 export async function onCitationEvent() {
-  const storyType = wps.Selection.StoryType
-  const isMainText = storyType === wps.Enum.wdMainTextStory
-  // 注释 story 的类型；其他 story（页眉、文本框等）一律不能操作引注。
-  const noteStoryType = noteTypeFromStoryType(storyType)
-  if (!isMainText && noteStoryType === null) {
-    alert(t("citation.notInMainText"))
-    return
-  }
-
-  const pref = await getPreference()
-  if (!pref) {
-    alert(t("citation.noStyle"))
-    return
-  }
-
-  // 插入脚注/尾注引注后要回移到的正文位置。
-  let updated = false
-  let caretAfterNoteReference: number | null = null
-  switch (pref.style.citationType) {
-    case "intext-citation": {
-      // in-text 引注保持现有行为：只允许在主文档正文中插入/编辑。
-      if (!isMainText) {
-        alert(t("citation.notInMainText"))
-        return
-      }
-      updated = await handleIntextCitation(wps.Selection.Range.Duplicate, pref.style)
-      break
+  // 一个用户动作只提示一次：插入阶段的请求错误由这里兜底，自动刷新阶段的
+  // 失败由 runRefreshAction 聚合后提示。
+  try {
+    const storyType = wps.Selection.StoryType
+    const isMainText = storyType === wps.Enum.wdMainTextStory
+    // 注释 story 的类型；其他 story（页眉、文本框等）一律不能操作引注。
+    const noteStoryType = noteTypeFromStoryType(storyType)
+    if (!isMainText && noteStoryType === null) {
+      alert(t("citation.notInMainText"))
+      return
     }
-    case "note-citation": {
-      if (isMainText) {
-        const range = wps.Selection.Range.Duplicate
-        const result = await handleNoteCitationInMainText(range, pref.style, pref.noteType)
-        updated = result.updated
-        caretAfterNoteReference = result.caretAfterNoteReference
-      }
-      else if (noteStoryType !== null) {
-        // 注释 story 内只允许编辑已有引注，不能新建注释。
-        updated = await handleNoteCitationInNoteStory(noteStoryType, pref.style)
-      }
-      else {
-        alert(t("citation.notInMainText"))
-        return
-      }
-      break
-    }
-    default: {
+
+    const pref = await getPreference()
+    if (!pref) {
       alert(t("citation.noStyle"))
       return
     }
-  }
 
-  if (!updated) {
-    return
-  }
-
-  await withProgress(t("citation.progressReason"), async () => {
-    if (pref.refreshAll) {
-      await refreshAll()
+    // 插入脚注/尾注引注后要回移到的正文位置。
+    let updated = false
+    let caretAfterNoteReference: number | null = null
+    switch (pref.style.citationType) {
+      case "intext-citation": {
+        // in-text 引注保持现有行为：只允许在主文档正文中插入/编辑。
+        if (!isMainText) {
+          alert(t("citation.notInMainText"))
+          return
+        }
+        updated = await handleIntextCitation(wps.Selection.Range.Duplicate, pref.style)
+        break
+      }
+      case "note-citation": {
+        if (isMainText) {
+          const range = wps.Selection.Range.Duplicate
+          const result = await handleNoteCitationInMainText(range, pref.style, pref.noteType)
+          updated = result.updated
+          caretAfterNoteReference = result.caretAfterNoteReference
+        }
+        else if (noteStoryType !== null) {
+          // 注释 story 内只允许编辑已有引注，不能新建注释。
+          updated = await handleNoteCitationInNoteStory(noteStoryType, pref.style)
+        }
+        else {
+          alert(t("citation.notInMainText"))
+          return
+        }
+        break
+      }
+      default: {
+        alert(t("citation.noStyle"))
+        return
+      }
     }
-    else {
-      await refresh()
-    }
-    notifyTaskpaneCitationsRefreshed()
-  })
 
-  // 刷新可能重建脚注/尾注再次挪动插入点，故回移放在刷新之后。
-  if (caretAfterNoteReference !== null) {
-    moveCaretToPosition(caretAfterNoteReference)
+    if (!updated) {
+      return
+    }
+
+    await runRefreshAction(async () => withProgress(t("citation.progressReason"), async () => {
+      if (pref.refreshAll) {
+        await refreshAll()
+      }
+      else {
+        await refresh()
+      }
+      notifyTaskpaneCitationsRefreshed()
+    }))
+
+    // 刷新可能重建脚注/尾注再次挪动插入点，故回移放在刷新之后。
+    if (caretAfterNoteReference !== null) {
+      moveCaretToPosition(caretAfterNoteReference)
+    }
+  }
+  catch (error) {
+    if (isRequestError(error)) {
+      alert(describeRequestError(error))
+      logError("Citation", "Citation request failed.", error.detail)
+      return
+    }
+    logError("Citation", "Failed to handle the citation event.", error)
+    alert(t("citation.error", { message: error instanceof Error ? error.message : String(error) }))
   }
 }
 
@@ -201,7 +216,9 @@ async function addIntextCitation(
       removeFieldSafely(field)
       return false
     }
-    data.source = source
+    // `/citation` 只回引用信息：保留宿主私有 decisions，否则编辑引注会丢掉
+    // “忽略/已处理”的文档条目决策。
+    data.source = withPreservedDecisions(source, data.source)
     field.Data = JSON.stringify(data)
     return true
   }
@@ -222,7 +239,7 @@ async function editIntextCitation(
     source: data.source,
   })
   if (!newSource) return false
-  data.source = newSource
+  data.source = withPreservedDecisions(newSource, data.source)
   field.Data = JSON.stringify(data)
   return true
 }
@@ -295,7 +312,7 @@ async function addNoteCitation(
       removeNoteSafely(note)
       return null
     }
-    data.source = source
+    data.source = withPreservedDecisions(source, data.source)
     field.Data = JSON.stringify(data)
     return note
   }
@@ -320,7 +337,7 @@ async function editNoteCitation(
     source: data.source,
   })
   if (!newSource) return false
-  data.source = newSource
+  data.source = withPreservedDecisions(newSource, data.source)
   field.Data = JSON.stringify(data)
   return true
 }

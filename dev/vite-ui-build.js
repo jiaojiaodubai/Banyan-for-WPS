@@ -19,16 +19,25 @@ export function createMoveUiHtmlFilesPlugin() {
         enforce: 'post',
         generateBundle(_options, bundle) {
             for (const [fileName, asset] of Object.entries(bundle)) {
-                if (fileName.startsWith('src/ui/') && fileName.endsWith('.html')) {
-                    const newFileName = fileName.replace('src/ui/', 'ui/')
-                    asset.fileName = newFileName
-                    if (asset.source && typeof asset.source === 'string') {
-                        asset.source = asset.source.replace(/\.\.\/\.\.\/assets\//g, '../assets/')
-                        asset.source = asset.source.replace(/\.\.\/\.\.\/ui\//g, './')
-                    }
-                    delete bundle[fileName]
-                    bundle[newFileName] = asset
+                if (!fileName.startsWith('src/ui/') || !fileName.endsWith('.html')) {
+                    continue
                 }
+
+                // Vite 8 bundles with Rolldown, where mutating the bundle in
+                // generateBundle (assigning/renaming an emitted asset) is
+                // ignored: the HTML pages were deleted but never re-emitted, so
+                // release bundles lost ui/*.html and the settings dialog /
+                // citation pane could not load in production. Emit the renamed
+                // copy through the plugin context instead, then drop the
+                // original entry.
+                const newFileName = fileName.replace('src/ui/', 'ui/')
+                let source = asset.source
+                if (typeof source === 'string') {
+                    source = source.replace(/\.\.\/\.\.\/assets\//g, '../assets/')
+                    source = source.replace(/\.\.\/\.\.\/ui\//g, './')
+                }
+                this.emitFile({ type: 'asset', fileName: newFileName, source })
+                delete bundle[fileName]
             }
         },
     }

@@ -1,4 +1,5 @@
 import type { IntextCitation, NoteCitation } from "../typings/style"
+import type { RefreshDataWithWarnings, RefreshWarning } from "../typings/extensions"
 import type {
   HostCitationContext,
   NoteCitationFieldPair,
@@ -35,9 +36,16 @@ import {
   richTextEquals,
 } from "../utils/field"
 import { RefreshResponseData } from "../typings/http"
-import { request, getDocumentId } from "../utils/http"
+import {
+  describeRequestError,
+  getDocumentId,
+  isRequestError,
+  request,
+  type BanyanRequestError,
+} from "../utils/http"
+import { withPreservedSourceDecisions } from "../utils/decisions"
 import { useI10n } from "../utils/i10n"
-import { logWarn } from "../utils/log"
+import { logError, logWarn } from "../utils/log"
 import { withProgress } from "../utils/progress"
 import type { Preference, PrefStyle, StyleOptionValues } from "./preference"
 import { asStyleBinding, getDocumentPreference, getPreference, normalizeNoteTypePreference } from "./preference"
@@ -54,10 +62,15 @@ import { withBatchUpdate } from "../utils/batch-update"
 
 const REFRESH_MESSAGE_ZH = {
   progressReason: "正在刷新引注...",
+  failedRequestsSuffix: "（共 {count} 个请求失败，已显示第一个错误。）",
+  warningStatus: "{count} 个条目不可访问，刷新结果使用了文档内缓存。",
+  genericError: "刷新未完成，请重试；若持续失败，请查看 Zotero 调试日志。",
 }
-
 const REFRESH_MESSAGE_EN = {
   progressReason: "Refreshing citations...",
+  failedRequestsSuffix: "({count} requests failed in total; the first error is shown.)",
+  warningStatus: "{count} inaccessible item(s); the refresh used the cached item data.",
+  genericError: "The refresh did not complete. Retry; if it happens again, check the Zotero debug log.",
 }
 
 const t = useI10n({
@@ -103,6 +116,201 @@ function indexCitationResponses(citations: RefreshResponseData["citations"]): Ma
   }
   return index
 }
+
+// --- Per-action refresh reporting -----------------------------------------
+//
+// WPS runs asynchronously: one "refresh" click can issue several `/refresh`
+// requests (one per chapter, plus one per section-end bibliography block), and
+// the old code raised an alert per failed request. Failures are now collected by
+// the action that owns the click and presented once. Warnings never block: they
+// are merged, logged, written to the status bar and kept for the document item
+// check.
+
+/** A deduplicated request failure; `code` is the backend error code. */
+export type RefreshFailure = {
+  code: string
+  message: string
+}
+
+export type RefreshActionReport = {
+  /** Number of failed requests (not deduplicated; a chapter loop can repeat a code). */
+  failedRequests: number
+  /** Distinct failures in first-seen order (usually one). */
+  failures: RefreshFailure[]
+  /** Deduplicated non-fatal warnings collected from every response. */
+  warnings: RefreshWarning[]
+  cancelled: boolean
+}
+
+export type RefreshActionOutcome<T> = {
+  result: T
+  report: RefreshActionReport
+}
+
+/** Warnings from the most recent refresh requests; the B1 UI reads this later. */
+let lastRefreshWarnings: RefreshWarning[] = []
+let activeReport: RefreshActionReport | null = null
+let actionDepth = 0
+
+function createRefreshReport(): RefreshActionReport {
+  return {
+    failedRequests: 0,
+    failures: [],
+    warnings: [],
+    cancelled: false,
+  }
+}
+
+/** Warnings recorded by the latest refresh requests (deduplicated). */
+export function getLastRefreshWarnings(): RefreshWarning[] {
+  return lastRefreshWarnings
+}
+
+function isRefreshWarning(value: unknown): value is RefreshWarning {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false
+  }
+  const row = value as Record<string, unknown>
+  return row.code === "inaccessible-item"
+    && typeof row.contextId === "string"
+    && typeof row.uri === "string"
+    && typeof row.reason === "string"
+}
+
+function warningKey(warning: RefreshWarning): string {
+  return `${warning.code}|${warning.reason}|${warning.uri}|${warning.contextId}`
+}
+
+function recordRefreshWarnings(raw: unknown): void {
+  if (!Array.isArray(raw)) {
+    return
+  }
+
+  const report = activeReport
+  const known = new Set(lastRefreshWarnings.map(warningKey))
+  const merged = report ? new Set(report.warnings.map(warningKey)) : null
+  for (const value of raw) {
+    if (!isRefreshWarning(value)) {
+      continue
+    }
+    const key = warningKey(value)
+    if (!known.has(key)) {
+      known.add(key)
+      lastRefreshWarnings.push(value)
+    }
+    if (report && merged && !merged.has(key)) {
+      merged.add(key)
+      report.warnings.push(value)
+    }
+  }
+}
+
+/**
+ * Record a failed `/refresh` request into the current action.
+ *
+ * Called from `requestRefresh`, so every chapter/bibliography request is
+ * covered. A failure without an active action (a direct `refresh()` call from
+ * automation) is only logged; the caller did not ask for a user prompt.
+ */
+function recordRefreshFailure(error: BanyanRequestError): void {
+  const report = activeReport
+  if (!report) {
+    logWarn("Refresh", `Refresh request failed outside a refresh action: [${error.code}] ${error.message}`, error.detail)
+    return
+  }
+
+  report.failedRequests += 1
+  logWarn("Refresh", `Refresh request ${report.failedRequests} failed: [${error.code}] ${error.message}`, error.detail)
+  if (error.code === "cancelled") {
+    report.cancelled = true
+    return
+  }
+  if (!report.failures.some((failure) => failure.code === error.code)) {
+    report.failures.push({ code: error.code, message: describeRequestError(error) })
+  }
+}
+
+/**
+ * One readable message for a refresh report.
+ *
+ * Exported so the settings dialog can show the failure inside the dialog
+ * instead of closing and losing the message behind a focus hand-off.
+ */
+export function describeRefreshReport(report: RefreshActionReport): string {
+  const primary = report.failures[0]
+  let message = primary ? primary.message : t("refresh.genericError")
+  if (report.failedRequests > 1) {
+    message += `\n${t("refresh.failedRequestsSuffix", { count: report.failedRequests })}`
+  }
+  return message
+}
+
+/** Present one action's report: a single alert for failures, status bar for warnings. */
+function presentRefreshReport(report: RefreshActionReport): void {
+  if (report.warnings.length > 0) {
+    const message = t("refresh.warningStatus", { count: report.warnings.length })
+    logWarn("Refresh", message, report.warnings)
+    try {
+      // Non-blocking by design: warnings never stop the refresh or ask for input.
+      Application.StatusBar = message
+    }
+    catch {
+      // Some hosts do not expose the status bar; the log still records warnings.
+    }
+  }
+
+  if (report.failedRequests > 0 && !report.cancelled) {
+    alert(describeRefreshReport(report))
+  }
+}
+
+/**
+ * Run one refresh user action.
+ *
+ * Nesting is allowed (an action may call `refresh()`/`refreshAll()` several
+ * times); only the outermost call owns the report and presents it. Pass
+ * `present: false` when the caller will present the report itself (the settings
+ * dialog keeps the failure inside its own window).
+ */
+export async function runRefreshAction<T>(
+  operation: () => Promise<T>,
+  options: { present?: boolean } = {},
+): Promise<RefreshActionOutcome<T>> {
+  const isRoot = actionDepth === 0
+  if (isRoot) {
+    activeReport = createRefreshReport()
+    lastRefreshWarnings = []
+  }
+  actionDepth += 1
+
+  let result: T | undefined
+  let thrown: unknown
+  let didThrow = false
+  try {
+    result = await operation()
+  }
+  catch (error) {
+    didThrow = true
+    thrown = error
+  }
+  finally {
+    actionDepth -= 1
+  }
+
+  const report = activeReport ?? createRefreshReport()
+  if (isRoot) {
+    activeReport = null
+    if (options.present !== false) {
+      presentRefreshReport(report)
+    }
+  }
+
+  if (didThrow) {
+    throw thrown
+  }
+  return { result: result as T, report }
+}
+
 
 /**
  * 文档的尾注模式（对应 VBA 的 FieldIsEndnoteGlobalMode / FieldIsEndnoteSectionMode）：
@@ -194,93 +402,138 @@ async function refreshBibliographyInRange(
   return true
 }
 
-function requestRefresh(
+/**
+ * One chapter/block `/refresh` request.
+ *
+ * Request failures are recorded into the current refresh action and reported as
+ * `null`, which is what every caller already handles ("skip this chapter").
+ * Warnings are non-fatal and merged into the action report. Only unexpected
+ * (non-request) errors still propagate.
+ */
+async function requestRefresh(
   prefs: Preference,
   contexts: HostCitationContext[],
   syncItems: boolean,
 ): Promise<RefreshResponseData | null> {
-  return request("refresh", {
-    documentId: getDocumentId(),
-    style: asStyleBinding(prefs.style),
-    contexts,
-    syncItems,
-  })
+  try {
+    const response = await request("refresh", {
+      documentId: getDocumentId(),
+      style: asStyleBinding(prefs.style),
+      contexts,
+      syncItems,
+    })
+    if (response) {
+      recordRefreshWarnings((response as RefreshResponseData & RefreshDataWithWarnings).warnings)
+    }
+    return response
+  }
+  catch (error) {
+    if (isRequestError(error)) {
+      recordRefreshFailure(error)
+      return null
+    }
+    throw error
+  }
 }
 
 export async function onRefreshEvent() {
-  await withProgress(t("refresh.progressReason"), async () => {
-    // 全局尾注模式下整套 note 池与唯一书目块都是文档级的，单章刷新没有意义。
-    const globalEndnoteMode = resolveEndnoteMode() === "global"
-    const pref = await getRefreshPreference(globalEndnoteMode)
-    if (!pref) {
-      logWarn("Refresh", "No style found, stopping refresh.")
-      return
-    }
-    if (globalEndnoteMode || pref.refreshAll) {
-      await refreshAll(pref.syncItems)
-    }
-    else {
-      await refresh(undefined, pref.syncItems)
-    }
-    notifyTaskpaneCitationsRefreshed()
-  })
+  try {
+    await runRefreshAction(async () => {
+      await withProgress(t("refresh.progressReason"), async () => {
+        // 全局尾注模式下整套 note 池与唯一书目块都是文档级的，单章刷新没有意义。
+        const globalEndnoteMode = resolveEndnoteMode() === "global"
+        const pref = await getRefreshPreference(globalEndnoteMode)
+        if (!pref) {
+          logWarn("Refresh", "No style found, stopping refresh.")
+          return
+        }
+        if (globalEndnoteMode || pref.refreshAll) {
+          await refreshAll(pref.syncItems)
+        }
+        else {
+          await refresh(undefined, pref.syncItems)
+        }
+        notifyTaskpaneCitationsRefreshed()
+      })
+    })
+  }
+  catch (error) {
+    // Request failures are aggregated into the action report; this catch only
+    // sees unexpected host/JS errors, which still deserve one prompt.
+    logError("Refresh", "Refresh action failed.", error)
+    alert(t("refresh.genericError"))
+  }
+}
+
+/** Result of the refresh triggered by saving a new citation style. */
+export type StyleChangeRefreshResult = {
+  changed: boolean
+  report: RefreshActionReport
 }
 
 export async function refreshForStyleChange(
   previousStyle: PrefStyle | undefined,
   nextStyle: PrefStyle,
-): Promise<boolean> {
+): Promise<StyleChangeRefreshResult> {
   if (isSameStyle(previousStyle, nextStyle)) {
-    return false
+    return { changed: false, report: createRefreshReport() }
   }
 
-  return withBatchUpdate("Banyan Refresh", () => withProgress(t("refresh.progressReason"), async () => {
-    // 记下迁移前的选区（`getUpdateRange()` 以选区为锚），迁移后恢复，见 restoreRefreshSelection。
-    const originalRange = wps.Selection.Range.Duplicate
-    const originalStory = wps.Selection.StoryType
+  // `present: false`: the settings dialog shows the failure inside its own
+  // window (closing it first would hide the message behind the host's focus
+  // hand-off).
+  const outcome = await runRefreshAction(
+    () => withBatchUpdate("Banyan Refresh", () => withProgress(t("refresh.progressReason"), async () => {
+      // 记下迁移前的选区（`getUpdateRange()` 以选区为锚），迁移后恢复，见 restoreRefreshSelection。
+      const originalRange = wps.Selection.Range.Duplicate
+      const originalStory = wps.Selection.StoryType
 
-    // 尾注是文档级 note 池：只要文档已有尾注引注，或新样式的新注释种类是尾注，
-    // 迁移/刷新都必须整篇进行，否则其它章节的域会留在旧类型里（同 VBA）。
-    const documentPref = getDocumentPreference()
-    const newNoteType = noteTypeForNewNote(normalizeNoteTypePreference(documentPref?.noteType))
-    let endnoteInvolved = resolveEndnoteMode() !== "none"
-    if (nextStyle.citationType === "note-citation" && newNoteType === NOTE_TYPE_ENDNOTE) {
-      endnoteInvolved = true
-    }
+      // 尾注是文档级 note 池：只要文档已有尾注引注，或新样式的新注释种类是尾注，
+      // 迁移/刷新都必须整篇进行，否则其它章节的域会留在旧类型里（同 VBA）。
+      const documentPref = getDocumentPreference()
+      const newNoteType = noteTypeForNewNote(normalizeNoteTypePreference(documentPref?.noteType))
+      let endnoteInvolved = resolveEndnoteMode() !== "none"
+      if (nextStyle.citationType === "note-citation" && newNoteType === NOTE_TYPE_ENDNOTE) {
+        endnoteInvolved = true
+      }
 
-    if (previousStyle && previousStyle.citationType !== nextStyle.citationType) {
+      if (previousStyle && previousStyle.citationType !== nextStyle.citationType) {
+        if (endnoteInvolved) {
+          if (nextStyle.citationType === "note-citation") {
+            migrateIntextCitationsToNotes(wps.ActiveDocument.Content, newNoteType)
+          }
+          else {
+            migrateNoteCitationsToIntext(wps.ActiveDocument.Content)
+            deleteBibliographyFieldsInNoteStories()
+          }
+        }
+        else {
+          const rangeToMigrate = getUpdateRange()
+          if (nextStyle.citationType === "note-citation") {
+            migrateIntextCitationsToNotes(rangeToMigrate, newNoteType)
+          }
+          else {
+            migrateNoteCitationsToIntext(rangeToMigrate)
+          }
+        }
+        restoreRefreshSelection(originalRange, originalStory)
+      }
+
       if (endnoteInvolved) {
-        if (nextStyle.citationType === "note-citation") {
-          migrateIntextCitationsToNotes(wps.ActiveDocument.Content, newNoteType)
-        }
-        else {
-          migrateNoteCitationsToIntext(wps.ActiveDocument.Content)
-          deleteBibliographyFieldsInNoteStories()
-        }
+        // 一次整篇刷新让尾注编号与书目范围跟选定的 note 模式保持一致。
+        await refreshAll()
+        notifyTaskpaneCitationsRefreshed()
+        return true
       }
-      else {
-        const rangeToMigrate = getUpdateRange()
-        if (nextStyle.citationType === "note-citation") {
-          migrateIntextCitationsToNotes(rangeToMigrate, newNoteType)
-        }
-        else {
-          migrateNoteCitationsToIntext(rangeToMigrate)
-        }
-      }
-      restoreRefreshSelection(originalRange, originalStory)
-    }
 
-    if (endnoteInvolved) {
-      // 一次整篇刷新让尾注编号与书目范围跟选定的 note 模式保持一致。
-      await refreshAll()
+      const refreshed = await refresh(getUpdateRange())
       notifyTaskpaneCitationsRefreshed()
-      return true
-    }
+      return refreshed
+    })),
+    { present: false },
+  )
 
-    const refreshed = await refresh(getUpdateRange())
-    notifyTaskpaneCitationsRefreshed()
-    return refreshed
-  }))
+  return { changed: outcome.result, report: outcome.report }
 }
 
 /**
@@ -401,14 +654,17 @@ async function refreshIntextRange(
       logWarn("Refresh", `Updated data for citation with id ${pair.context.id} is not a valid intext citation, skipping.`)
       continue
     }
-    const nextJson = JSON.stringify(updatedData)
+    // 响应可能带回 decisions，也可能只回来 source（旧后端/其它路由）：写回前
+    // 先把已有决策合并回来，避免刷新丢掉“忽略/已处理”的记录。
+    const mergedData = withPreservedSourceDecisions(updatedData, pair.data)
+    const nextJson = JSON.stringify(mergedData)
     if (nextJson.length === 0) {
       logWarn("Refresh", `Could not serialize updated data for citation with id ${pair.context.id}, skipping.`)
       continue
     }
     // 与请求前缓存的文本相同：整个域都不需要触碰。
     if (pair.text === nextJson) continue
-    if (applyIntextCitationData(pair.field, updatedData, pair.data)) {
+    if (applyIntextCitationData(pair.field, mergedData, pair.data)) {
       didUpdateCitation = true
     }
   }
@@ -490,13 +746,14 @@ async function refreshNoteCitationsWithRequest(
       logWarn("Refresh", `Updated data for citation with id ${pair.context.id} is not a valid note citation, skipping.`)
       continue
     }
-    const nextJson = JSON.stringify(updatedData)
+    const mergedData = withPreservedSourceDecisions(updatedData, pair.data)
+    const nextJson = JSON.stringify(mergedData)
     if (nextJson.length === 0) {
       logWarn("Refresh", `Could not serialize updated data for citation with id ${pair.context.id}, skipping.`)
       continue
     }
     if (pair.text === nextJson) continue
-    if (applyNoteCitationData(pair.note, pair.field, updatedData, pair.data, pair.kind)) {
+    if (applyNoteCitationData(pair.note, pair.field, mergedData, pair.data, pair.kind)) {
       changed = true
     }
   }
@@ -724,6 +981,31 @@ function collectNotePairContexts(pairs: NoteCitationFieldPair[]): HostCitationCo
     byId.set(context.id, context)
   }
   return [...byId.values()]
+}
+
+/**
+ * Every citation context in the document (in-text first, then all note
+ * citations), without issuing a request.
+ *
+ * Prerequisite for the B1 document item check: the `/document-items` route scans
+ * exactly these contexts, using the same `noteType`/`page`/`decisions` rules as
+ * refresh. Kept here so the scan and the refresh cannot drift apart.
+ */
+export function collectDocumentContexts(): HostCitationContext[] {
+  const contexts: HostCitationContext[] = []
+
+  for (const pair of collectIntextCitationFieldsInRange(wps.ActiveDocument.Content)) {
+    const data = readFieldData<IntextCitation>(pair.field)
+    if (!isIntextCitation(data)) continue
+    contexts.push(buildCitationContext(pair.field, data.source, pair.id))
+  }
+  for (const pair of collectAllNoteCitations()) {
+    const data = readFieldData<NoteCitation>(pair.field)
+    if (!isNoteCitation(data)) continue
+    contexts.push(buildCitationContext(pair.field, data.source, pair.id, pair.kind))
+  }
+
+  return contexts
 }
 
 // --- 引注数据写入 ----------------------------------------------------------

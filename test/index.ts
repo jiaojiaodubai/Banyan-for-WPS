@@ -6,6 +6,8 @@ import { runEndnoteTests } from "./endnote.test"
 import { runFieldTests } from "./field.test"
 import { TestContext, type PerformanceMetric } from "./framework"
 import { runHttpTests } from "./http.test"
+import { runOperationLockTests } from "./operation-lock.test"
+import { runRefreshReportTests } from "./refresh-report.test"
 import { runRefreshTests } from "./refresh.test"
 
 /*
@@ -174,7 +176,7 @@ async function runPerformanceTestsOnce(): Promise<void> {
 
     const backend = await probeBackend()
     console.info(`[INFO] backend ${backend.available ? `available at ${backend.baseUrl}` : "unavailable; live backend tests will be skipped"}`)
-    const suites = [runHttpTests, runFieldTests, runCitationTests, runRefreshTests, runBibliographyTests, runEndnoteTests, runEndnoteScenarioTests]
+    const suites = [runHttpTests, runOperationLockTests, runFieldTests, runCitationTests, runRefreshTests, runRefreshReportTests, runBibliographyTests, runEndnoteTests, runEndnoteScenarioTests]
     for (const runSuite of suites) {
       // 让出事件循环：一轮同步宿主调用占满主线程时，长轮询与主线程 tick 都发不出去
       // （桥的信标在 Web Worker 里，不受影响）。留一拍让它们有机会上报。
