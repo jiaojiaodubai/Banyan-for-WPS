@@ -1,4 +1,5 @@
-import { request, getDocumentId } from "../utils/http"
+import { describeRequestError, getDocumentId, isRequestError, request } from "../utils/http"
+import { withPreservedDecisions } from "../utils/decisions"
 import { useI10n } from "../utils/i10n"
 import { withProgress } from "../utils/progress"
 import { withBatchUpdate } from "../utils/batch-update"
@@ -141,6 +142,13 @@ export async function onBibliographyEvent(): Promise<void> {
     await addBibliography(mode.range)
   }
   catch (error) {
+    if (isRequestError(error)) {
+      // 409（另一次刷新还没结束）等 HTTP 错误要显示后端错误码对应的可读提示，
+      // 不能落进通用网络错误。
+      alert(describeRequestError(error))
+      logError("Bibliography", "Bibliography request failed.", error.detail)
+      return
+    }
     logError("Bibliography", "Failed to handle bibliography event.", error)
     alert(t("bibliography.error", { message: getErrorMessage(error) }))
   }
@@ -177,7 +185,7 @@ async function editBibliographyEntry(field: Wps.Field): Promise<void> {
     extraSource: pref.extraSource,
   })
   if (!response) {
-    alert(t("bibliography.bibliographyFailed"))
+    // 用户取消：静默返回（FEATURES “用户取消 → 静默返回”）。
     return
   }
   if (!isBibliographyEntry(response.line)) {
@@ -197,7 +205,10 @@ async function editBibliographyEntry(field: Wps.Field): Promise<void> {
   addBookmarkToField(field, getBibliographyBookmarkName(response.line.id))
   await savePreference({
     ...pref,
-    extraSource: response.extraSource,
+    // 条目编辑只更新 source 的引用信息：保留宿主私有 decisions。
+    extraSource: response.extraSource
+      ? withPreservedDecisions(response.extraSource, pref.extraSource)
+      : undefined,
   })
 }
 
@@ -298,9 +309,9 @@ async function addBibliographyBlock(
       syncItems: pref.syncItems,
     })
     if (!response) {
+      // 用户取消：静默移除占位域并返回，不当作错误。
       removeFieldSafely(pendingField)
       pendingField = null
-      alert(t("bibliography.refreshFailed"))
       return
     }
     const lines = response.bibliography.filter((line) =>
@@ -358,7 +369,7 @@ async function addEndnoteGlobalBibliography(): Promise<void> {
       syncItems: pref.syncItems,
     })
     if (!response) {
-      alert(t("bibliography.refreshFailed"))
+      // 用户取消：静默返回，保留已有书目块。
       return
     }
     const lines = response.bibliography.filter((line) =>

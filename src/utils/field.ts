@@ -10,7 +10,9 @@ import type {
   NoteCitation,
 } from "../typings/style"
 import type { StyleIdentifier } from "../typings/http"
+import type { CitationDecisions } from "../typings/extensions"
 import type { InlineMark, RichText } from "../typings/unit"
+import { getSourceDecisions } from "./decisions"
 import { logError, logInfo, logWarn } from "./log"
 
 export const FIELD_PLACEHOLDER_COLOR = "#ff0000"
@@ -54,9 +56,13 @@ export type NoteHandle = Wps.Footnote | Wps.Endnote
  * 发送给后端的 context。core 合约允许 note 引注额外携带 `noteType` 宿主事实；
  * 本仓库的 `typings/style.d.ts` 是后端接口文件的本地副本，按约束不能直接改，
  * 因此用交叉类型扩展（等同 TypeScript 类型扩展写法）。
+ *
+ * `decisions` 是宿主私有的文档条目决策：放在 context 顶层（不是嵌套在
+ * source 里重复一遍），后端会先据此过滤扫描再剥离，样式脚本看不到它。
  */
 export type HostCitationContext = CitationContext & {
   noteType?: NoteType
+  decisions?: CitationDecisions
 }
 
 /**
@@ -1248,6 +1254,12 @@ export function buildCitationContext(
     id,
     page: 0,
     ...source,
+  }
+  // 决策随 source 一起拷贝到 context 顶层；源数据可能是旧文档或被改坏的 JSON，
+  // 因此只接受字符串值。后端会在生成前剥离，不会泄漏给样式脚本。
+  const decisions = getSourceDecisions(source)
+  if (decisions) {
+    context.decisions = decisions
   }
   if (noteType === NOTE_TYPE_ENDNOTE) {
     context.page = 0
