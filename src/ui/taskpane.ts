@@ -7,7 +7,7 @@ import { getLocalPreference } from "../modules/preference"
 import type { IntextCitation, NoteCitation } from "../typings/style"
 import { getConfig } from "../utils/config"
 import { isIntextCitation, isNoteCitation, readFieldData } from "../utils/field"
-import { request } from "../utils/http"
+import { describeRequestError, isRequestError, request } from "../utils/http"
 import { useI10n } from "../utils/i10n"
 
 function getAssetUrl(filename: string): string {
@@ -772,7 +772,9 @@ async function showInLibrary(item: CitationItem) {
     await request("showInLibrary", { uri: item.itemUri })
   }
   catch (error) {
-    alert(t("taskpane.showLibraryError", { message: getErrorMessage(error) }))
+    alert(t("taskpane.showLibraryError", {
+      message: isRequestError(error) ? describeRequestError(error) : getErrorMessage(error),
+    }))
   }
 }
 
