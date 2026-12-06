@@ -1239,8 +1239,8 @@ export function isEndnoteSectionMode(): boolean {
 /**
  * 构造发送给后端的 citation context（VBA 的 FieldCitationContext）。
  *
- * - in-text：`page` 为引用所在页，不带 `noteType`；
- * - 脚注：`page` 为引用标记所在页，带 `noteType: "footnote"`；
+ * - in-text：`page: 0`（无宿主页哨兵），不带 `noteType`，也不读取页码；
+ * - 脚注：`page` 为引用标记所在页（取不到时为 `0`），带 `noteType: "footnote"`；
  * - 尾注：固定 `page: 0`（兼容哨兵：让按页重编号的旧样式退化为连续编号），带
  *   `noteType: "endnote"`。
  */
@@ -1252,7 +1252,7 @@ export function buildCitationContext(
 ): HostCitationContext {
   const context: HostCitationContext = {
     id,
-    page: pageNumberForField(field),
+    page: 0,
     ...source,
   }
   // 决策随 source 一起拷贝到 context 顶层；源数据可能是旧文档或被改坏的 JSON，
@@ -1266,6 +1266,7 @@ export function buildCitationContext(
     context.noteType = NOTE_TYPE_ENDNOTE
   }
   else if (noteType === NOTE_TYPE_FOOTNOTE) {
+    context.page = pageNumberForField(field)
     context.noteType = NOTE_TYPE_FOOTNOTE
   }
   return context

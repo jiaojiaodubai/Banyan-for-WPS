@@ -354,6 +354,7 @@ export async function runEndnoteTests(context: TestContext): Promise<void> {
       const intextField = createIntextCitationAtRange(getDocumentEnd(), intextData)
       const intextContext = buildCitationContext(intextField, intextData.source, intextData.id)
       assert.equal("noteType" in intextContext, false)
+      assert.equal(intextContext.page, 0)
     }
     finally {
       resetTestDocument()
