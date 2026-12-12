@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     Opens a throwaway Word document through COM, imports the Banyan VBA source
-    modules from the Banyan-for-Word repo plus test\consistency\word-scenario.bas,
+    modules from the Word VBA front-end repo plus test\consistency\word-scenario.bas,
     runs RunConsistencyScenario (scenarios A-E), writes the normalized field JSON
     and closes everything again without saving.
 
@@ -24,7 +24,9 @@
     JSON output path. Defaults to test\consistency\out\word-fields.json.
 
 .PARAMETER WordRepoRoot
-    Path to the Banyan-for-Word repo (VBA sources + VbeEncodingHelpers.ps1).
+    Path to the Word VBA front-end repo (VBA sources + VbeEncodingHelpers.ps1).
+    Defaults to the sibling submodule `integrations/Banyan-for-Word-VBA` in the
+    Banyan plugin workspace.
 
 .PARAMETER RunTimeoutSeconds
     Hard limit for the COM run before the watchdog kills the automation Word.
@@ -36,16 +38,20 @@
 [CmdletBinding()]
 param(
     [string]$OutputPath = (Join-Path $PSScriptRoot "out\word-fields.json"),
-    [string]$WordRepoRoot = (Join-Path $PSScriptRoot "..\..\..\Banyan-for-Word-VBA"),
+    [string]$WordRepoRoot = "",
     [int]$RunTimeoutSeconds = 240
 )
 
 $ErrorActionPreference = "Stop"
 
 # --- Validate inputs -------------------------------------------------------
+if ([string]::IsNullOrWhiteSpace($WordRepoRoot)) {
+    $siblingRepo = Join-Path $PSScriptRoot "..\..\..\Banyan-for-Word-VBA"
+    $WordRepoRoot = (Resolve-Path -LiteralPath $siblingRepo).Path
+}
 $helperPath = Join-Path $WordRepoRoot "VbeEncodingHelpers.ps1"
 if (-not (Test-Path -LiteralPath $helperPath)) {
-    throw "VbeEncodingHelpers.ps1 not found under '$WordRepoRoot'. Pass -WordRepoRoot <path-to-Banyan-for-Word>."
+    throw "VbeEncodingHelpers.ps1 not found under '$WordRepoRoot'. Pass -WordRepoRoot <path-to-Banyan-for-Word-VBA>."
 }
 . $helperPath
 

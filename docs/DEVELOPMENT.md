@@ -978,17 +978,49 @@ npm run test:wps
 - **互斥**：同一时刻只跑一轮，重复调用直接拒绝（桥不能强杀页面 JS，被中止的命令还会继续跑）；
 - **清理**：临时文档带 `BANYAN_TEST_FIXTURE` 标记，开跑前先扫掉上次异常中断（刷新页面、
   重启宿主）留下的残留，只动带标记的文档；
-- **宿主生命周期**：`test:wps` 带 `--launch` —— 没有页面接入时由桥启动 WPS，跑完由桥
-  把它关掉；本来就开着的实例桥不会动（要保留调试用 `--keep-wps`）。
+- **宿主生命周期**：`test:wps` 现在由 `scripts/run-wps-test.mjs` 驱动。它先确认没有
+  已在运行的 WPS（WPS 单实例，桥无法在旧实例上接入开发页），临时从 `publish.xml`
+  摘掉已安装的终端用户加载项（其文件被插件更新后 WPS 会弹“加载项已被修改，是否继续
+  加载？”模态，挡住开发页；跑完原样恢复），用绝对路径的探针文档启动 WPS，并把本次
+  启动的 WPS 关掉；本来就开着的实例不会被碰（脚本会直接报错要求先关闭）。
 
 因此调试时不要在一轮测试跑着的时候刷新页面或重启 WPS：那会打断 `finally`，
 残留要等下一轮开跑时才被清掉。
 刷新性能测试还会将富文本渲染拆分为结果文本写入、字段样式、局部 mark 样式和链接处理，并在独立夹具中对照 `Application.Options` 的分页、拼写检查和语法检查开关；测试结束后会恢复这些选项及屏幕刷新状态。
 
+### 发布前门禁
+
+发布前运行 `npm run verify:release`：依次执行 `npm run lint:check`、`npx tsc --noEmit`、
+`npm run build`，再对构建产物做静态检查——`dist/` 与 `release/Banyan_<version>/` 逐文件一致、
+`index.html`/`manifest.xml`/`ribbon.xml` 与设置对话框、引注窗格的 `ui/*.html` 及其脚本/图片引用齐全、
+无开发期产物、Ribbon 控件与 `OnAction`/标签/图标一致、功能覆盖矩阵完整。静态检查只认 `release/` 产物，因此旧版本
+缺少 `ui/*.html` 的坏包会直接失败。
+
+加 `--live` 时追加执行真实 WPS 套件作为功能 E2E 门禁（需要 WPS 与调试桥，与 `npm run test:wps`
+相同）：
+
+```shell
+npm run verify:release -- --live
+```
+
+各功能的 live 入口如下（门禁会断言这些命令出现在本文档中；开发服务器运行时可用它们手动触发）：
+
+| 功能 | 自动化覆盖 | live E2E 命令 |
+| --- | --- | --- |
+| 正文 / 脚注 / 尾注引注 | `citation`、`endnote`、`endnote-scenarios` | `npm run test:wps` |
+| 参考文献表 | `bibliography` | `npm run test:wps` |
+| 刷新 | `refresh`、`refresh-report` | `npm run test:wps` |
+| 章节分隔符 | `endnote`、`endnote-scenarios`（范围/章节逻辑） | `npx wps-bridge click btnChapterBreak` |
+| 转换 Zotero 域 | —（仅宿主脚注↔尾注转换场景） | `npx wps-bridge click btnConvert` |
+| 定稿 | — | `npx wps-bridge click btnUnlink` |
+| 设置 | `refresh-report`（偏好读写、样式切换刷新） | `npx wps-bridge click btnSettings` |
+| 引注窗格 | — | `npx wps-bridge click btnCitationPane` |
+| 暗色主题 | — | `npx wps-bridge click btnDarkTheme` |
+
 ## 尾注实现与验收（WPS）
 
 > 状态：已实现并通过自动化测试与跨宿主产物一致性验收；GUI/PDF 端到端仍需人工验证。
-> 基准实现：`Banyan-for-Word`（VBA 尾注 + style options）；需求与行为矩阵见
+> 基准实现：Word VBA 前端（插件仓库的 `integrations/Banyan-for-Word-VBA` 子模块）；需求与行为矩阵见
 > `internal/HANDOVER-ENDNOTES.md`。
 
 ### 1. 代码结构

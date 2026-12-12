@@ -37,7 +37,7 @@ import scenarioData from "./scenario-data.json"
  *
  * ```shell
  * npx wps-bridge run ./test/consistency/wps-scenario.ts \
- *   --arg "本仓库/test/consistency/out/wps-fields.json"
+ *   --arg "<本仓库>/test/consistency/out/wps-fields.json"
  * ```
  *
  * Without `--arg` the JSON is written to `%TEMP%\banyan-consistency-wps.json`;
