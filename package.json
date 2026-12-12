@@ -7,7 +7,8 @@
 		"dev": "vite --port 3889",
 		"build": "node build.js",
 		"build:vite": "vite build",
-		"test:wps": "wps-bridge run ./test/index.ts --expect-report --launch",
+		"test:wps": "node scripts/run-wps-test.mjs",
+		"verify:release": "node scripts/verify-release.mjs",
 		"preview": "vite preview",
 		"lint:fix": "eslint --fix",
 		"lint:check": "eslint ."
@@ -24,7 +25,7 @@
 		"jiti": "^2.6.1",
 		"typescript-eslint": "^8.72.0",
 		"vite": "latest",
-		"wps-js-addin-debug-bridge": "github:jiaojiaodubai/wps-js-addin-debug-bridge#v0.1.0",
+		"wps-js-addin-debug-bridge": "github:jiaojiaodubai/wps-js-addin-debug-bridge#v0.2.0",
 		"wps-jsapi-declare": "latest",
 		"wpsjs": "latest",
 		"zotero-types": "^4.1.2"

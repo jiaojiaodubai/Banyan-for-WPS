@@ -27,14 +27,17 @@
 
 ## 前置条件
 
-- Windows + Word 16（VBA 工程访问已启用）：Word 侧 runner 会导入 `integrations\Banyan-for-Word-VBA\src` 下的 VBA 源码，默认路径可用 `-WordRepoRoot` 覆盖。
+- Windows + Word 16（VBA 工程访问已启用）：Word 侧 runner 默认导入同一插件仓库的
+  `integrations/Banyan-for-Word-VBA/src` 下的 VBA 源码（相对本脚本定位）；单独克隆本仓库时
+  用 `-WordRepoRoot` 指定 Word 前端仓库。
 - WPS + 本仓库 dev server + wps-js-addin-debug-bridge：WPS 侧由调试桥在加载项页面内执行。**不要**在跑本工具时再开另一个调试桥客户端。
 - Node 18+（`compare.mjs` 只用内置模块）。
 
 ## 一、跑 Word 侧
 
+在插件工作区的本仓库目录（`integrations/Banyan-for-WPS`）执行：
+
 ```powershell
-cd 本仓库
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\test\consistency\run-word.ps1
 ```
 
@@ -48,8 +51,8 @@ Word side OK: 7 scenario(s), 14 field record(s) -> ...\test\consistency\out\word
 可选参数：
 
 ```powershell
-# 输出到别处 / 指定 Banyan-for-Word 仓库 / 调整 COM 运行硬超时（秒）
-pwsh -File .\test\consistency\run-word.ps1 -OutputPath D:\tmp\word-fields.json -WordRepoRoot D:\Banyan-for-Word -RunTimeoutSeconds 300
+# 输出到别处 / 指定 Word 前端仓库 / 调整 COM 运行硬超时（秒）
+pwsh -File .\test\consistency\run-word.ps1 -OutputPath D:\tmp\word-fields.json -WordRepoRoot D:\Banyan-for-Word-VBA -RunTimeoutSeconds 300
 ```
 
 runner 的清理约定：
@@ -63,7 +66,7 @@ runner 的清理约定：
 dev server 与调试桥就绪后，在仓库根目录执行：
 
 ```powershell
-npx wps-bridge run ./test/consistency/wps-scenario.ts --arg "本仓库/test/consistency/out/wps-fields.json"
+npx wps-bridge run ./test/consistency/wps-scenario.ts --arg "<本仓库>/test/consistency/out/wps-fields.json"
 ```
 
 - `--arg` 可省略；省略时写到 `%TEMP%\banyan-consistency-wps.json`，页面日志会打印实际路径（`[CONSISTENCY] wps-json=...`）。
@@ -73,7 +76,6 @@ npx wps-bridge run ./test/consistency/wps-scenario.ts --arg "本仓库/test/cons
 ## 三、比对
 
 ```powershell
-cd 本仓库
 node test\consistency\compare.mjs `
   --word test\consistency\out\word-fields.json `
   --wps  test\consistency\out\wps-fields.json
