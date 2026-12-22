@@ -1,6 +1,14 @@
 const LOG_PREFIX = "[Banyan]"
 const DESKTOP_LOG_FILE = "Banyan-for-WPS-debug.log"
 
+// --- Desktop debug log switch (release default: false) ---
+// Keep this false in committed source: release builds must never write log
+// files to the user's Desktop. To troubleshoot with a user, edit this constant
+// to true in the source they run, rebuild/reload the add-in, reproduce the
+// issue, then collect `Banyan-for-WPS-debug.log` from their Desktop. Restore
+// false and delete the Desktop file after debugging.
+const DESKTOP_DEBUG_LOG = false
+
 let pendingDesktopLines: string[] = []
 let desktopFlushScheduled = false
 let desktopLogInitialized = false
@@ -103,6 +111,9 @@ function enqueueDesktopLog(line: string): void {
 }
 
 function logDesktopLine(level: "INFO" | "WARN" | "ERROR" | "TRACE", scope: string, message: string, args: unknown[]): void {
+  if (!DESKTOP_DEBUG_LOG) {
+    return
+  }
   const serializedArgs = args.map(arg => stringifyArg(arg)).join(" ")
   const line = `${nowIsoTimestamp()} [${level}] ${formatMessage(scope, message)}${serializedArgs ? ` ${serializedArgs}` : ""}\n`
   enqueueDesktopLog(line)

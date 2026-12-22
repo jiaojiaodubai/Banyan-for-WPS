@@ -646,11 +646,20 @@ console.error("错误信息")
 
 ### 5. 桌面日志
 
-项目内置了日志模块 `src/utils/log.ts`，可将关键调试日志写入桌面文件：
+正式版默认不写桌面日志。`src/utils/log.ts` 顶部保留了明显的源码开关：
 
-- 日志文件名：`Banyan-for-WPS-debug.log`
+```typescript
+const DESKTOP_DEBUG_LOG = false
+```
+
+- `logInfo`、`logWarn`、`logError` 始终输出到控制台。
+- 只有把 `DESKTOP_DEBUG_LOG` 改为 `true` 并重新构建/重载加载项后，日志才会写入桌面文件
+  `Banyan-for-WPS-debug.log`。正式构建在开关为 `false` 时不会包含桌面写入代码。
+- 排查用户问题时可让用户编辑源码中的该常量并重启复现，随后收集桌面日志；完成后恢复
+  `false` 并删除桌面上的日志文件。不要提交 `true`，发布门禁会拒绝包含桌面日志写入代码的产物。
+
 - 适用于定位宿主行为差异、网络异常和字段遍历问题
-- 结论确认后应清理临时埋点，避免长期调试噪声
+- 测试入口另外写出的 `Banyan-for-WPS-performance.log` 仅用于开发测试，不在正式包中
 
 ## 构建和部署
 
